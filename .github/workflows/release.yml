@@ -1,0 +1,130 @@
+name: Сборка
+
+# Метка вида v0.1.0 собирает exe и apk, проверяет их и публикует релиз.
+# Ручной запуск делает то же самое, но без публикации.
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-build.txt
+      - name: Тесты
+        run: python -m unittest discover tests
+      - name: Собрать exe
+        run: >-
+          pyinstaller --noconfirm --onefile --noconsole --name NPC-Voices
+          --icon static/icon.ico --add-data "static;static" launcher.pyw
+      - name: Проверить, что exe запускается
+        shell: pwsh
+        env:
+          NPC_NO_BROWSER: "1"
+          NPC_HOST: 127.0.0.1
+        run: |
+          $app = Start-Process dist/NPC-Voices.exe -PassThru
+          foreach ($i in 1..40) {
+            try { $hello = Invoke-RestMethod http://127.0.0.1:8000/api/hello -TimeoutSec 2; break } catch { Start-Sleep 1 }
+          }
+          Stop-Process -Id $app.Id -Force
+          if ($hello.app -ne "npc-voices") { throw "exe не ответил" }
+          "Версия $($hello.version)"
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$($hello.version)") {
+            throw "Метка $env:GITHUB_REF_NAME не совпадает с VERSION в server.py"
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe
+          path: dist/NPC-Voices.exe
+
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - name: Собрать apk
+        working-directory: android
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          export APP_VERSION="$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' ../server.py)"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            export ANDROID_KEYSTORE="$RUNNER_TEMP/release.p12"
+            echo "$KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE"
+          fi
+          gradle --no-daemon assembleRelease
+          mv app/build/outputs/apk/release/app-release.apk NPC-Voices.apk
+          "$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner" verify --print-certs NPC-Voices.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: android/NPC-Voices.apk
+
+  phone:
+    name: apk на виртуальном телефоне
+    needs: apk
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v4
+        with:
+          name: apk
+      - name: Включить ускорение эмулятора
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: python android/check.py NPC-Voices.apk screens
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screens
+          path: screens
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [exe, apk, phone]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          pattern: "{exe,apk}"
+          merge-multiple: true
+      - name: Опубликовать релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd files && sha256sum NPC-Voices.exe NPC-Voices.apk > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" files/* --prerelease --title "Голоса NPC ${GITHUB_REF_NAME#v}, пробная версия" --notes-file RELEASE_NOTES.md

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Голоса NPC</string>
+
+    <color name="background">#101614</color>
+    <color name="surface">#222C28</color>
+    <color name="text">#E6ECE8</color>
+    <color name="muted">#A3B1AA</color>
+    <color name="accent">#E3A94F</color>
+    <color name="on_accent">#1D1505</color>
+    <color name="icon_background">#1C3A30</color>
+
+    <style name="App" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/background</item>
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:statusBarColor">@color/background</item>
+        <item name="android:navigationBarColor">@color/background</item>
+    </style>
+</resources>

@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+.gradle/
+local.properties
+*.jks
+*.p12
+*.keystore
+*.db
+log.txt
+.claude/
