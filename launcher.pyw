@@ -25,7 +25,6 @@ INSTALLED = HOME / "installed.txt"
 ICON = APP / "static" / "icon.ico"
 TITLE = "Голоса NPC"
 LOCK_PORT = 47653  # занят, пока окно открыто: второй щелчок по иконке попадёт сюда
-OLLAMA_PORT = 11434
 NO_WINDOW = subprocess.CREATE_NO_WINDOW
 
 BG, SURFACE, TEXT, MUTED = "#101614", "#222c28", "#e6ece8", "#a3b1aa"
@@ -62,19 +61,6 @@ def prepare(say) -> None:
     INSTALLED.write_text(wanted, "utf-8")
 
 
-def start_ollama() -> subprocess.Popen | None:
-    """Ollama обычно запускается вместе с Windows. Если её закрыли, поднимаем сами."""
-    program = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
-    with socket.socket() as probe:
-        probe.settimeout(1)
-        if probe.connect_ex(("127.0.0.1", OLLAMA_PORT)) == 0 or not program.exists():
-            return None
-    return subprocess.Popen(
-        [str(program), "serve"], creationflags=NO_WINDOW, stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-
-
 def open_workshop(url: str) -> None:
     """Edge умеет показать страницу отдельным окном без вкладок. Нет Edge - откроется обычный браузер."""
     if os.environ.get("NPC_NO_BROWSER"):
@@ -93,7 +79,6 @@ class Backend:
     def __init__(self, events: queue.Queue):
         self.events = events
         self.server: subprocess.Popen | None = None
-        self.ollama: subprocess.Popen | None = None
         self.stopping = False
 
     def start(self) -> None:
@@ -106,7 +91,6 @@ class Backend:
         try:
             self._say("Запускаем…", "")
             prepare(self._say)
-            self.ollama = self.ollama or start_ollama()
             environment = {
                 **os.environ, "NPC_LAUNCHER": "1", "PYTHONUTF8": "1",
                 "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
@@ -132,17 +116,22 @@ class Backend:
         except OSError as error:
             self.events.put({"kind": "failed", "title": "Не получилось запустить", "detail": str(error)})
 
+    def retry_ai(self) -> None:
+        try:
+            self.server.stdin.write("retry\n")
+            self.server.stdin.flush()
+        except (AttributeError, OSError, ValueError):
+            pass  # сервер уже остановился, об этом окно узнает само
+
     def stop(self) -> None:
-        """Сервер завершается сам, когда закрывается его ввод: успевает освободить видеокарту."""
+        """Сервер завершается сам, когда закрывается его ввод: освобождает видеокарту и закрывает Ollama."""
         self.stopping = True
         if self.server and self.server.poll() is None:
             try:
                 self.server.stdin.close()
-                self.server.wait(timeout=8)
+                self.server.wait(timeout=10)
             except (OSError, subprocess.TimeoutExpired):
-                self.server.kill()
-        if self.ollama and self.ollama.poll() is None:
-            quiet_run("taskkill", "/T", "/F", "/PID", str(self.ollama.pid))
+                quiet_run("taskkill", "/T", "/F", "/PID", str(self.server.pid))
 
 
 class Window:
@@ -169,11 +158,14 @@ class Window:
         buttons = tk.Frame(root, bg=BG)
         self.main = self._button(buttons, "Открыть мастерскую", self.main_action, ACCENT, ON_ACCENT)
         self.exit = self._button(buttons, "Остановить и выйти", self.quit, SURFACE, TEXT)
+        self.again = self._button(root, "Повторить", self.backend.retry_ai, SURFACE, TEXT)
 
-        self.title.grid(sticky="w")
-        self.detail.grid(sticky="w", pady=(4, 14))
-        self.bar.grid(sticky="we")
-        buttons.grid(sticky="we", pady=(16, 0))
+        self.title.grid(row=0, sticky="w")
+        self.detail.grid(row=1, sticky="w", pady=(4, 14))
+        self.bar.grid(row=2, sticky="we")
+        self.again.grid(row=3, sticky="we")
+        self.again.grid_remove()
+        buttons.grid(row=4, sticky="we", pady=(16, 0))
         self.main.pack(side="left", padx=(0, 12))
         self.exit.pack(side="right")
         root.columnconfigure(0, minsize=380)
@@ -222,7 +214,16 @@ class Window:
             text="Запустить снова" if kind == "failed" else "Открыть мастерскую",
         )
         self._enable(bool(self.url) or kind == "failed")
-        if kind in ("loading", "started"):
+        if kind == "problem":
+            self.again.grid()
+        else:
+            self.again.grid_remove()
+        if kind == "progress":
+            self.bar.stop()
+            self.bar.configure(mode="determinate", value=event["fraction"] * 100)
+            self.bar.grid()
+        elif kind in ("loading", "started"):
+            self.bar.configure(mode="indeterminate")
             self.bar.grid()
             self.bar.start(12)
         else:

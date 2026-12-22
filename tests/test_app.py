@@ -1,9 +1,12 @@
 """Запуск из папки npc-app: python -m unittest discover tests"""
 
 import asyncio
+import hashlib
 import io
 import json
+import shutil
 import sys
+import tempfile
 import unittest
 import unittest.mock
 import zipfile
@@ -17,6 +20,7 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
 import agent  # noqa: E402
+import ai_setup  # noqa: E402
 import importer  # noqa: E402
 import llm  # noqa: E402
 import server  # noqa: E402
@@ -421,11 +425,92 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
         async def missing(_):
             return web.json_response({"error": "model not found"}, status=404)
         self.assertEqual(await self.collect(llm.Ollama(await self.fake_server("/api/chat", handler), "m")), "Привет")
-        with self.assertRaisesRegex(llm.LLMError, "ollama pull m"):
+        with self.assertRaisesRegex(llm.LLMError, "ещё не скачана"):
             await self.collect(llm.Ollama(await self.fake_server("/api/chat", missing), "m"))
-        with self.assertRaisesRegex(llm.LLMError, "не отвечает"):
+        with self.assertRaisesRegex(llm.LLMError, "ещё не запущен"):
             await self.collect(llm.Ollama("http://127.0.0.1:9", "m"))
 
 
-if __name__ == "__main__":
-    unittest.main()
+class AISetupTest(unittest.IsolatedAsyncioTestCase):
+    """Автозагрузка ИИ против поддельной Ollama и поддельного сайта с архивом."""
+
+    async def asyncSetUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        self.events = []
+        self.setup_ = ai_setup.AISetup(self.folder, lambda kind, title, detail="", fraction=0: self.events.append((kind, title, detail, fraction)))
+        self.models, self.pulls, self.answers = [], 0, []
+        app = web.Application()
+        app.router.add_get("/api/version", lambda _: web.json_response({"version": "0"}))
+        app.router.add_get("/api/tags", self.tags)
+        app.router.add_post("/api/pull", self.pull)
+        app.router.add_get("/ollama.zip", self.archive)
+        self.fake = TestServer(app)
+        await self.fake.start_server()
+        self.addAsyncCleanup(self.fake.close)
+        self.url = str(self.fake.make_url("")).rstrip("/")
+        self.ollama = llm.Ollama(self.url, "m")
+        patch = unittest.mock.patch.multiple(ai_setup, RETRY_PAUSE=0, OLLAMA_ZIP=self.url + "/ollama.zip")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    async def tags(self, _):
+        return web.json_response({"models": [{"name": name} for name in self.models]})
+
+    async def pull(self, _):
+        self.pulls += 1
+        lines = self.answers.pop(0)
+        if lines[-1].get("status") == "success":
+            self.models.append("m:latest")
+        return web.Response(text="\n".join(map(json.dumps, lines)))
+
+    async def archive(self, request):
+        self.ranges.append(request.headers.get("Range"))
+        start = int((request.headers.get("Range") or "bytes=0-")[6:-1])
+        if start:
+            return web.Response(status=206, body=self.zip[start:])
+        return web.Response(body=self.zip)
+
+    async def test_ready_model_downloads_nothing(self):
+        self.models = ["m:latest"]
+        await self.setup_.prepare(self.ollama)
+        self.assertEqual((self.pulls, self.events), (0, []))
+
+    async def test_pull_survives_break_and_shows_progress(self):
+        half = {"status": "x", "digest": "a", "total": 4 * 10**9, "completed": 2 * 10**9}
+        self.answers = [[half], [{"error": "connection reset"}], [half, {"status": "success"}]]
+        await self.setup_.prepare(self.ollama)
+        self.assertEqual(self.pulls, 3)
+        self.assertIn(("Скачиваем ИИ: 2,0 из 4,0 ГБ", 0.5), [(e[1], e[3]) for e in self.events])
+
+    async def test_clear_reasons_are_not_retried(self):
+        for error, text in (("redirect target not allowed: x resolves to non-public 198.18.0.1", "VPN"),
+                            ("pull model manifest: file does not exist", "нет на ollama.com"),
+                            ("no space left on device", "кончилось место")):
+            self.answers, self.pulls = [[{"error": error}]], 0
+            with self.assertRaisesRegex(ai_setup.SetupError, text):
+                await self.setup_.prepare(self.ollama)
+            self.assertEqual(self.pulls, 1)
+
+    async def test_no_space(self):
+        with self.assertRaisesRegex(ai_setup.SetupError, "Не хватает места"):
+            ai_setup.need_space(self.folder, 10**18)
+
+    async def test_program_download_resumes_and_checks_sum(self):
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as package:
+            package.writestr("ollama.exe", "программа")
+        self.zip, self.ranges = buffer.getvalue(), []
+        part = self.folder / f"ollama-{ai_setup.OLLAMA_VERSION}.zip.part"
+        part.write_bytes(self.zip[:10])
+        with unittest.mock.patch.object(ai_setup, "OLLAMA_SHA256", hashlib.sha256(self.zip).hexdigest()):
+            await self.setup_._download_program()
+        self.assertEqual(self.ranges, ["bytes=10-"])
+        self.assertTrue((self.folder / "ollama" / "ollama.exe").is_file())
+        self.assertFalse(part.exists())
+        with self.assertRaisesRegex(ai_setup.SetupError, "с ошибкой"):
+            await self.setup_._download_program()  # сумма настоящего архива не подойдёт
+        self.assertFalse(part.exists())
+
+
+if __name__ == "__main__":    unittest.main()

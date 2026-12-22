@@ -459,7 +459,7 @@ async function aiPage(root) {
   const ollamaBox = h("div", { class: "stack" },
     field("Модель", model, settings.ollama_models.length
       ? `Установлены: ${settings.ollama_models.join(", ")}`
-      : "Ollama сейчас не отвечает. Установите её с ollama.com, скачайте модель и вернитесь сюда."),
+      : "Приложение само скачает и запустит модель. Ход загрузки виден в маленьком окне запуска."),
     h("datalist", { id: "ollama-models" }, ...settings.ollama_models.map((item) => h("option", { value: item }))),
     field("Адрес Ollama", url));
   function toggle() {

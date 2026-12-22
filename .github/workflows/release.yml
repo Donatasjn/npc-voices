@@ -27,22 +27,10 @@ jobs:
         run: >-
           pyinstaller --noconfirm --onefile --noconsole --name NPC-Voices
           --icon static/icon.ico --add-data "static;static" launcher.pyw
-      - name: Проверить, что exe запускается
-        shell: pwsh
+      - name: Проверить exe на чистом компьютере, ИИ скачивается сам
         env:
-          NPC_NO_BROWSER: "1"
-          NPC_HOST: 127.0.0.1
-        run: |
-          $app = Start-Process dist/NPC-Voices.exe -PassThru
-          foreach ($i in 1..40) {
-            try { $hello = Invoke-RestMethod http://127.0.0.1:8000/api/hello -TimeoutSec 2; break } catch { Start-Sleep 1 }
-          }
-          Stop-Process -Id $app.Id -Force
-          if ($hello.app -ne "npc-voices") { throw "exe не ответил" }
-          "Версия $($hello.version)"
-          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne "v$($hello.version)") {
-            throw "Метка $env:GITHUB_REF_NAME не совпадает с VERSION в server.py"
-          }
+          NPC_MODEL: qwen3.5:0.8b
+        run: python tests/check_exe.py dist/NPC-Voices.exe
       - uses: actions/upload-artifact@v4
         with:
           name: exe

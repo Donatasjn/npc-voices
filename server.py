@@ -18,9 +18,10 @@ from aiohttp import web
 import agent
 import importer
 import llm
+from ai_setup import AISetup, SetupError
 from store import NPC_TEXT_FIELDS, Store
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 STATIC = Path(__file__).parent / "static"
 # Не рядом с кодом: папка проекта может лежать в облаке, а здесь переписка и ключ API.
 DATA_DIR = Path(os.environ.get("NPC_DATA_DIR") or Path.home() / ".npc-voices")
@@ -31,7 +32,7 @@ MAX_AVATAR = 5_000_000
 MAX_MESSAGE = 2000
 DEFAULT_PROVIDER = "ollama"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
-DEFAULT_OLLAMA_MODEL = "qwen3.5:9b"
+DEFAULT_OLLAMA_MODEL = os.environ.get("NPC_MODEL", "qwen3.5:9b")
 
 CSP = (
     "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; "
@@ -144,6 +145,7 @@ class Talk:
 STORE = web.AppKey("store", Store)
 TALK = web.AppKey("talk", Talk)
 PORT = web.AppKey("port", dict)
+AI_WANTED = web.AppKey("ai_wanted", asyncio.Event)
 routes = web.RouteTableDef()
 
 
@@ -556,6 +558,7 @@ async def put_settings(request: web.Request) -> web.Response:
     store.set_setting("ollama_model", model)
     if key or data.get("forget_claude_key") is True:
         store.set_setting("claude_key", key)
+    request.app[AI_WANTED].set()  # новую модель, возможно, надо скачать
     return web.json_response({})
 
 
@@ -580,6 +583,7 @@ def make_app(store: Store, provider=None) -> web.Application:
     app[STORE] = store
     app[TALK] = Talk(store, provider)
     app[PORT] = {}
+    app[AI_WANTED] = asyncio.Event()
     app.add_routes(routes)
     app.router.add_static("/static", STATIC)
     app.on_response_prepare.append(add_headers)
@@ -592,43 +596,71 @@ def make_app(store: Store, provider=None) -> web.Application:
     return app
 
 
-def report(kind: str, title: str, detail: str = "", url: str = "") -> None:
+def report(kind: str, title: str, detail: str = "", url: str = "", fraction: float = 0) -> None:
     """Сообщает о ходе запуска: окну launcher.pyw в JSON, в консоль обычным текстом."""
     if os.environ.get("NPC_LAUNCHER"):
-        print(json.dumps({"kind": kind, "title": title, "detail": detail, "url": url}), flush=True)
+        event = {"kind": kind, "title": title, "detail": detail, "url": url, "fraction": fraction}
+        print(json.dumps(event), flush=True)
+    elif kind == "progress":
+        print(f"\r  {title}   ", end="", flush=True)
     else:
         print(f"  {title} {detail}".rstrip(), flush=True)
 
 
-async def warm_up(provider: llm.Claude | llm.Ollama) -> None:
-    if isinstance(provider, llm.Ollama):
-        report("loading", "Загружаем ИИ…", "Это до двух минут. Персонажей можно готовить уже сейчас.")
-        try:
+async def ready_ai(talk: Talk, setup: AISetup) -> None:
+    """Доводит ИИ до готовности. Запускается при старте, по кнопке «Повторить» и после смены настроек."""
+    provider = talk.current_provider()
+    try:
+        if isinstance(provider, llm.Ollama):
+            report("loading", "Готовим ИИ…", "")
+            await setup.prepare(provider)
+            report("loading", "Загружаем ИИ в видеокарту…", "Это до двух минут. Персонажей можно готовить уже сейчас.")
             await provider.warm_up()
-        except llm.LLMError as error:
-            report("problem", "ИИ не готов", error.for_master)
-            return
-    report("ready", "Готово к игре", "Не закрывайте это окно, пока играете.")
+        report("ready", "Готово к игре", "Не закрывайте это окно, пока играете.")
+    except SetupError as error:
+        report("problem", "ИИ не готов", str(error))
+    except llm.LLMError as error:
+        report("problem", "ИИ не готов", error.for_master)
+    except Exception:
+        log.exception("Сбой при подготовке ИИ")
+        report("problem", "ИИ не готов", "Внутренняя ошибка, подробности в log.txt.")
 
 
-async def stop_signal() -> None:
-    """Окно запуска закрывает наш ввод, когда пора завершаться. В консоли ждём Ctrl+C."""
+async def keep_ai_ready(talk: Talk, setup: AISetup, wanted: asyncio.Event) -> None:
+    """Каждый новый запрос прерывает прежнюю подготовку: могла смениться модель."""
+    current: asyncio.Task | None = None
+    try:
+        while True:
+            await wanted.wait()
+            wanted.clear()
+            if current:
+                current.cancel()
+                await asyncio.gather(current, return_exceptions=True)
+            current = asyncio.create_task(ready_ai(talk, setup))
+    finally:
+        if current:
+            current.cancel()
+
+
+async def stop_signal(retry: asyncio.Event) -> None:
+    """Окно запуска присылает строку на каждое «Повторить», а перед выходом закрывает наш ввод."""
     stop = asyncio.Event()
     if os.environ.get("NPC_LAUNCHER"):
         loop = asyncio.get_running_loop()
 
-        def wait() -> None:
-            sys.stdin.buffer.read()
+        def listen() -> None:
+            for _ in sys.stdin.buffer:
+                loop.call_soon_threadsafe(retry.set)
             loop.call_soon_threadsafe(stop.set)
 
-        threading.Thread(target=wait, daemon=True).start()
-    await stop.wait()
-
+        threading.Thread(target=listen, daemon=True).start()
+    await stop.wait()  # в консоли ждём Ctrl+C
 
 async def serve() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     store = Store(DATA_DIR / "data.db")
     app = make_app(store)
+    setup = AISetup(DATA_DIR, report)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
@@ -644,13 +676,16 @@ async def serve() -> None:
         app[PORT]["port"] = port
         url = f"http://localhost:{port}/master#key={store.master_key()}"
         report("started", "Мастерская открыта:", "" if os.environ.get("NPC_LAUNCHER") else url, url)
-        warming = asyncio.create_task(warm_up(app[TALK].current_provider()))
-        await stop_signal()
-        warming.cancel()
+        app[AI_WANTED].set()
+        keeper = asyncio.create_task(keep_ai_ready(app[TALK], setup, app[AI_WANTED]))
+        await stop_signal(app[AI_WANTED])
+        keeper.cancel()
+        await asyncio.gather(keeper, return_exceptions=True)
         provider = app[TALK].current_provider()
         if isinstance(provider, llm.Ollama):
             await provider.unload()
     finally:
+        setup.close()
         await runner.cleanup()
 
 
