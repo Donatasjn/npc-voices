@@ -1,12 +1,16 @@
 pluginManagement {
     repositories {
         google()
+        // Зеркало Google: сам Maven Central ограничивает серверы GitHub (ошибка 429).
+        maven { url = "https://maven-central.storage-download.googleapis.com/maven2/" }
         mavenCentral()
     }
 }
 dependencyResolutionManagement {
     repositories {
         google()
+        // Зеркало Google: сам Maven Central ограничивает серверы GitHub (ошибка 429).
+        maven { url = "https://maven-central.storage-download.googleapis.com/maven2/" }
         mavenCentral()
     }
 }
