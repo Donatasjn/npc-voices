@@ -34,7 +34,9 @@ MAX_UPLOAD = 25_000_000
 MAX_AVATAR = 5_000_000
 MAX_MESSAGE = 2000
 MAX_PLAYERS = 40
-JOIN_MISSES = 10  # столько раз в минуту можно ошибиться с кодом партии
+# Столько раз в минуту можно ошибиться с кодом партии: одному телефону в сети Wi-Fi и всем гостям из интернета вместе.
+JOIN_MISSES = 10
+INTERNET_JOIN_MISSES = 30
 RETURN_SECONDS = 600  # столько живёт просьба вернуться в партию
 DEFAULT_PROVIDER = "ollama"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -265,20 +267,15 @@ async def avatar(request: web.Request) -> web.Response:
 
 
 # --- вход игрока ---
-def visitor(request: web.Request) -> str:
-    """Адрес посетителя. Через интернет все приходят от cloudflared, настоящий адрес он кладёт в заголовок."""
-    if request.remote in ("127.0.0.1", "::1"):
-        return request.headers.get("Cf-Connecting-Ip", request.remote)
-    return request.remote or ""
-
-
 def session_by_code(request: web.Request, code: str) -> dict:
     """Ищет партию и не даёт подбирать код перебором."""
-    misses, who, now = request.app[MISSES], visitor(request), time.monotonic()
+    misses, who, now = request.app[MISSES], request.remote or "", time.monotonic()
+    # Гости из интернета приходят через ssh на этом же компьютере, их адресов мы не знаем.
+    limit = INTERNET_JOIN_MISSES if who in ("127.0.0.1", "::1") else JOIN_MISSES
     for key in [key for key, times in misses.items() if times[-1] < now - 60]:
         del misses[key]
     recent = [moment for moment in misses.get(who, []) if moment > now - 60]
-    if len(recent) >= JOIN_MISSES:
+    if len(recent) >= limit:
         raise fail(429, "Слишком много неверных кодов. Подождите минуту.")
     session = request.app[STORE].session_by_code(code)
     if not session:
@@ -360,8 +357,9 @@ async def tunnel_view(request: web.Request) -> web.Response:
 
 @routes.post("/api/m/tunnel")
 async def tunnel_switch(request: web.Request) -> web.Response:
-    tunnel = request.app[TUNNEL]
-    if (await read_json(request)).get("on") is True:
+    tunnel, on = request.app[TUNNEL], (await read_json(request)).get("on") is True
+    request.app[STORE].set_setting("internet", "1" if on else "")  # помним выбор до следующего запуска
+    if on:
         tunnel.start(request.app[PORT].get("port", PORTS[0]))
     else:
         tunnel.stop()
@@ -723,7 +721,8 @@ async def ready_ai(talk: Talk, setup: AISetup) -> None:
             await setup.prepare(provider)
             report("loading", "Загружаем ИИ в видеокарту…", "Это до двух минут. Персонажей можно готовить уже сейчас.")
             await provider.warm_up()
-        report("ready", "Готово к игре", "Не закрывайте это окно, пока играете.")
+        internet = " Доступ через интернет включён." if talk.store.setting("internet") else ""
+        report("ready", "Готово к игре", "Не закрывайте это окно, пока играете." + internet)
     except SetupError as error:
         report("problem", "ИИ не готов", str(error))
     except llm.LLMError as error:
@@ -783,6 +782,8 @@ async def serve() -> None:
         app[PORT]["port"] = port
         url = f"http://localhost:{port}/master#key={store.master_key()}"
         report("started", "Мастерская открыта:", "" if os.environ.get("NPC_LAUNCHER") else url, url)
+        if store.setting("internet"):
+            app[TUNNEL].start(port)
         app[AI_WANTED].set()
         keeper = asyncio.create_task(keep_ai_ready(app[TALK], setup, app[AI_WANTED]))
         await stop_signal(app[AI_WANTED])

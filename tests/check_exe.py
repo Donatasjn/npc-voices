@@ -15,9 +15,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from tunnel import VERSION as CLOUDFLARED  # noqa: E402
-
 BASE = "http://127.0.0.1:8000"
 AI_MINUTES = 20
 
@@ -95,7 +92,7 @@ print("игрок поговорил через интернет", flush=True)
 subprocess.run(["taskkill", "/F", "/PID", str(app.pid)], check=True, capture_output=True)
 subprocess.run(["taskkill", "/F", "/FI", "WINDOWTITLE eq Голоса NPC"], capture_output=True)
 for _ in range(30):
-    if not any(map(running, ("ollama.exe", "NPC-Voices.exe", f"cloudflared-{CLOUDFLARED}.exe"))):
+    if not any(map(running, ("ollama.exe", "NPC-Voices.exe", "ssh.exe"))):
         break
     time.sleep(1)
 else:

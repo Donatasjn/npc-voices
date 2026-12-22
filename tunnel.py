@@ -1,32 +1,41 @@
-"""Временная ссылка https://….trycloudflare.com, по которой игроки заходят из любой точки мира.
+"""Постоянная ссылка https://….srv.us, по которой игроки заходят из любой точки мира.
 
-Работает через cloudflared: он сам держит связь с Cloudflare, роутер настраивать не нужно.
-Адрес живёт, пока запущено приложение, в следующий раз будет другим.
+Связь держит ssh, встроенный в Windows: он сам соединяется с сервисом srv.us, роутер настраивать не нужно.
+Адрес вычисляется из ключа, который лежит в папке данных, поэтому каждый раз получается тем же самым.
 """
 
 import asyncio
 import logging
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
-
-import aiohttp
 
 import downloads
 from downloads import SetupError
 
 log = logging.getLogger("npc")
 
-VERSION = "2026.12.2"
-PROGRAM_URL = (
-    f"https://github.com/cloudflare/cloudflared/releases/download/{VERSION}/cloudflared-windows-amd64.exe"
-)
-PROGRAM_SHA256 = "6957105acaf646bd45a85f651057bde93738a7124dc41d6324f8abfe530a7264"
-CONNECT_SECONDS = 40
-ADDRESS = re.compile(r"https://(?!api\.)[a-z0-9-]+\.trycloudflare\.com")
-CONNECTED = "Registered tunnel connection"
-# Спрашиваем адрес не у Windows: если спросить слишком рано, она надолго запомнит, что его нет.
-DNS_QUERY = "https://cloudflare-dns.com/dns-query"
+SERVICE = "srv.us"
+# Имя пользователя указано явно, иначе ssh отправил бы сервису имя учётной записи Windows.
+LOGIN = f"npc@{SERVICE}"
+KEY = "internet_key"
+CONNECT_SECONDS = 25
+FIRST_ATTEMPTS = 3
+RECONNECT_PAUSE = 3
+ADDRESS = re.compile(rf"https://[a-z0-9-]+\.{re.escape(SERVICE)}")
+
+
+def find_tool(name: str) -> str:
+    built_in = Path(os.environ.get("SystemRoot", "")) / "System32" / "OpenSSH" / f"{name}.exe"
+    found = str(built_in) if built_in.is_file() else shutil.which(name)
+    if not found:
+        raise SetupError(
+            "В Windows не хватает компонента «Клиент OpenSSH». Добавьте его: "
+            "Параметры, Приложения, Дополнительные компоненты."
+        )
+    return found
 
 
 class Tunnel:
@@ -60,18 +69,27 @@ class Tunnel:
         self._process = None
 
     async def _run(self, port: int) -> None:
+        """Держит связь, пока не попросят остановиться. После обрыва адрес остаётся прежним."""
+        failures = 0
         try:
-            program = await self._program()
-            self.detail = "Соединяемся с интернетом…"
-            url, output = await asyncio.wait_for(self._connect(program, port), CONNECT_SECONDS)
-            self.detail = "Ждём, пока ссылка заработает…"
-            await self._wait_for_dns(url)
-            self.status, self.url, self.detail = "on", url, ""
-            async for _ in output:  # читаем до конца, иначе cloudflared встанет на полном буфере
-                pass
-            raise SetupError("Связь через интернет прервалась. Включите её снова, ссылка будет новой.")
-        except TimeoutError:
-            self._fail("Не удаётся соединиться. Чаще всего мешает VPN: выключите его на компьютере и повторите.")
+            await self._make_key()
+            while True:
+                try:
+                    self.url = await asyncio.wait_for(self._connect(port), CONNECT_SECONDS)
+                    self.status, self.detail, failures = "on", "", 0
+                    async for _ in self._process.stdout:  # закончится вместе со связью
+                        pass
+                except (SetupError, TimeoutError) as error:
+                    failures += 1
+                    if self.status == "starting" and failures >= FIRST_ATTEMPTS:
+                        raise SetupError(
+                            "Не удаётся соединиться с сервисом srv.us. Проверьте интернет. "
+                            "Если включён VPN, выключите его и повторите."
+                        ) from error
+                self._kill()
+                if self.status == "on":
+                    self.detail = "Связь прервалась, восстанавливаем. Ссылка останется прежней."
+                await asyncio.sleep(RECONNECT_PAUSE)
         except SetupError as error:
             self._fail(str(error))
         except Exception:
@@ -82,47 +100,36 @@ class Tunnel:
         self._kill()
         self.status, self.url, self.detail = "problem", "", detail
 
-    async def _program(self) -> Path:
-        program = self.folder / f"cloudflared-{VERSION}.exe"
-        if not program.exists():
-            self.detail = "Скачиваем помощника для связи, 53 МБ. Это нужно один раз."
-            part = program.with_suffix(".part")
-            await downloads.with_retries(lambda: downloads.fetch(PROGRAM_URL, part))
-            await asyncio.to_thread(downloads.check_sum, part, PROGRAM_SHA256)
-            part.rename(program)
-        return program
-
-    async def _connect(self, program: Path, port: int) -> tuple[str, asyncio.StreamReader]:
-        # Свой пустой файл настроек: с чужим из папки пользователя временные ссылки не работают.
-        config = self.folder / "cloudflared.yml"
-        config.touch()
-        self._process = await asyncio.create_subprocess_exec(
-            str(program), "tunnel", "--config", str(config), "--no-autoupdate", "--url", f"http://127.0.0.1:{port}",
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-            creationflags=downloads.NO_WINDOW,
+    async def _make_key(self) -> None:
+        if (self.folder / KEY).exists():
+            return
+        process = await self._spawn(
+            find_tool("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-C", "npc-voices", "-f", KEY
         )
-        url, lines = "", []
-        async for raw in self._process.stderr:
-            line = raw.decode("utf-8", "replace").strip()
-            lines = [*lines[-9:], line]
-            if found := ADDRESS.search(line):
-                url = url or found[0]
-            if CONNECTED in line and url:
-                return url, self._process.stderr
-        log.warning("cloudflared остановился:\n%s", "\n".join(lines))
-        if any("429" in line for line in lines):
-            raise SetupError("Cloudflare просит подождать: слишком много новых ссылок. Повторите через несколько минут.")
-        raise SetupError("Не удалось создать ссылку. Проверьте интернет, выключите VPN и повторите.")
+        if await process.wait() != 0:
+            raise SetupError("Не удалось создать ключ для ссылки. Проверьте, что на диске есть место.")
 
-    @staticmethod
-    async def _wait_for_dns(url: str) -> None:
-        query = {"name": url.removeprefix("https://"), "type": "A"}
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5), trust_env=True) as http:
-            for _ in range(15):
-                try:
-                    async with http.get(DNS_QUERY, params=query, headers={"Accept": "application/dns-json"}) as response:
-                        if (await response.json(content_type=None)).get("Answer"):
-                            return
-                except (aiohttp.ClientError, TimeoutError, ValueError, AttributeError):
-                    pass  # проверка вспомогательная: не вышло - отдаём ссылку как есть
-                await asyncio.sleep(1)
+    async def _connect(self, port: int) -> str:
+        self._process = await self._spawn(
+            find_tool("ssh"), "-T", "-F", "none", "-i", KEY,
+            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=internet_hosts",
+            "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=15",
+            "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3",
+            "-R", f"1:127.0.0.1:{port}", LOGIN,
+        )
+        lines = []
+        async for raw in self._process.stdout:
+            line = raw.decode("utf-8", "replace").strip()
+            if found := ADDRESS.search(line):
+                return found[0]
+            lines = [*lines[-9:], line]
+        log.warning("ssh не соединился:\n%s", "\n".join(lines))
+        raise SetupError("ssh завершился")
+
+    async def _spawn(self, *command: str) -> asyncio.subprocess.Process:
+        # Пути к ключам относительные: в имени папки пользователя могут быть пробелы и кириллица.
+        return await asyncio.create_subprocess_exec(
+            *command, cwd=self.folder, creationflags=downloads.NO_WINDOW,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )

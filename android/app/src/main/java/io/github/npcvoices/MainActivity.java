@@ -14,6 +14,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -142,6 +143,12 @@ public class MainActivity extends Activity {
                 } catch (ActivityNotFoundException noBrowser) {
                     // открыть нечем, остаёмся в игре
                 }
+                return true;
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                recreate(); // системе не хватило памяти: открываем игру заново, а не закрываемся
                 return true;
             }
 

@@ -52,6 +52,8 @@ export function makeApi(getToken, onUnauthorized) {
     } catch {
       throw new ApiError(0, "Нет связи с компьютером мастера. Проверьте интернет или Wi-Fi.");
     }
+    // Так отвечает сервис ссылок, пока связь с компьютером мастера прервана.
+    if ([502, 503, 504].includes(response.status)) throw new ApiError(0, "Компьютер мастера сейчас не на связи.");
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       const error = new ApiError(response.status, data.error ?? `Ошибка сервера (${response.status}).`, data);

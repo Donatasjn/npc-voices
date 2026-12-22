@@ -22,7 +22,7 @@ const areaInput = (value, rows = 3, props = {}) => autoGrow(h("textarea", { rows
 // --- ссылки и приглашения ---
 const WAYS = {
   wifi: ["Рядом, по Wi-Fi", "Телефон должен быть в той же сети Wi-Fi, что и компьютер."],
-  net: ["Через интернет", "Откроется из любого места. Ссылка работает, пока запущено приложение, в следующий раз она будет новой."],
+  net: ["Через интернет", "Откроется из любого места, пока у вас запущено приложение. Ссылка постоянная, в следующий раз будет та же."],
 };
 
 /** Окно со ссылкой и QR-кодом. Способ выбирает мастер: домашняя сеть или интернет. */
@@ -57,6 +57,7 @@ async function shareDialog(title, note, path, extra) {
   function netView() {
     if (tunnel.status === "on") {
       return linkView([tunnel.url],
+        tunnel.detail && h("div", { class: "notice" }, h("span", {}, tunnel.detail)),
         h("button", { class: "danger-text", type: "button", onclick: (event) => busy(event.target, () => switchTunnel(false)) }, "Выключить доступ через интернет"));
     }
     if (tunnel.status === "starting") {
@@ -65,7 +66,7 @@ async function shareDialog(title, note, path, extra) {
     const start = (label) => h("button", { class: "primary", type: "button", onclick: (event) => busy(event.target, () => switchTunnel(true)) }, label);
     if (tunnel.status === "problem") return [h("div", { class: "notice error" }, h("span", {}, tunnel.detail)), start("Попробовать снова")];
     return [
-      h("p", {}, "Программа создаст временную защищённую ссылку через сервис Cloudflare. Давайте её только тем, кого зовёте в игру."),
+      h("p", {}, "Программа создаст защищённую ссылку через бесплатный сервис srv.us. Давайте её только тем, кого зовёте в игру. Выключить доступ можно в любой момент."),
       start("Включить доступ через интернет"),
     ];
   }

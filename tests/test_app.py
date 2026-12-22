@@ -233,17 +233,15 @@ class AppTest(AioHTTPTestCase):
             self.assertEqual(answer.get("token"), token if allow else None)
             self.assertEqual((await self.call("GET", path, token=""))["status"], "denied")  # только один раз
 
-    async def test_code_guessing_is_slowed_per_visitor(self):
+    async def test_code_guessing_is_slowed(self):
         session, _ = await self.party()
 
-        async def guess(code, who):
-            response = await self.client.get(f"/api/join/{code}", headers={"Cf-Connecting-Ip": who})
-            return response.status
-        misses = [await guess("AAAAAA", "1.1.1.1") for _ in range(server.JOIN_MISSES + 1)]
-        self.assertEqual(misses, [404] * server.JOIN_MISSES + [429])
-        self.assertEqual(await guess(session["code"], "1.1.1.1"), 429)
-        self.assertEqual(await guess(session["code"], "2.2.2.2"), 200)
-
+        async def guess(code):
+            return (await self.client.get(f"/api/join/{code}")).status
+        with unittest.mock.patch.object(server, "INTERNET_JOIN_MISSES", 3):
+            self.assertEqual([await guess("AAAAAA") for _ in range(4)], [404, 404, 404, 429])
+            self.assertEqual(await guess(session["code"]), 429)
+        self.assertEqual(await guess(session["code"]), 200)
     async def test_party_has_player_limit(self):
         session, _ = await self.party()
         with unittest.mock.patch.object(server, "MAX_PLAYERS", 1):
@@ -472,59 +470,64 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
 
 
 class TunnelTest(unittest.IsolatedAsyncioTestCase):
-    """Вместо cloudflared - маленькая программа на Python, которая печатает то же самое."""
+    """Вместо ssh - маленькая программа на Python, которая печатает то же самое."""
 
-    async def run_fake(self, script, seconds=5):
+    READY = "print('1: https://abc123.srv.us/', flush=True)\n"
+
+    async def make(self, *scripts):
+        """Каждый следующий запуск ssh выполняет следующую программу, последняя повторяется."""
         folder = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        (folder / tunnel.KEY).write_text("ключ")
         made = tunnel.Tunnel(folder)
         self.addCleanup(made.stop)
-        real = asyncio.create_subprocess_exec
+        self.commands, scripts = [], list(scripts)
+        real = made._spawn
 
-        async def fake(*_, **options):
-            return await real(sys.executable, "-c", "import sys,time\n" + script, **options)
-
-        async def no_wait(_):
-            return None
-        with (unittest.mock.patch.object(tunnel.asyncio, "create_subprocess_exec", fake),
-              unittest.mock.patch.object(tunnel, "CONNECT_SECONDS", seconds),
-              unittest.mock.patch.object(made, "_wait_for_dns", no_wait),
-              unittest.mock.patch.object(made, "_program", unittest.mock.AsyncMock(return_value=Path("x")))):
-            made.start(8000)
-            self.assertEqual(made.view()["status"], "starting")
-            for _ in range(200):
-                if made.status != "starting":
-                    break
-                await asyncio.sleep(0.05)
+        async def fake(*command):
+            self.commands.append(command)
+            script = scripts.pop(0) if len(scripts) > 1 else scripts[0]
+            return await real(sys.executable, "-c", "import sys,time\n" + script)
+        for patch in (unittest.mock.patch.object(made, "_spawn", fake),
+                      unittest.mock.patch.object(tunnel, "CONNECT_SECONDS", 3),
+                      unittest.mock.patch.object(tunnel, "RECONNECT_PAUSE", 0.2)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        made.start(8000)
+        self.assertEqual(made.status, "starting")
         return made
 
-    READY = ("print('INF | https://api.trycloudflare.com |\\nINF | https://two-words.trycloudflare.com |\\n'"
-             "'INF Registered tunnel connection connIndex=0', file=sys.stderr, flush=True)\n")
+    async def wait_for(self, condition):
+        for _ in range(300):
+            if condition():
+                return
+            await asyncio.sleep(0.05)
+        self.fail("не дождались")
 
     async def test_link_appears_and_disappears(self):
-        made = await self.run_fake(self.READY + "time.sleep(60)")
-        self.assertEqual(made.view(), {"status": "on", "url": "https://two-words.trycloudflare.com", "detail": ""})
+        made = await self.make(self.READY + "time.sleep(60)")
+        await self.wait_for(lambda: made.status == "on")
+        self.assertEqual(made.url, "https://abc123.srv.us")
+        self.assertIn("1:127.0.0.1:8000", self.commands[0])
+        self.assertEqual(self.commands[0][-1], "npc@srv.us")  # имя учётной записи Windows не уходит
         process = made._process
         made.stop()
-        self.assertEqual(made.view()["status"], "off")
+        self.assertEqual(made.view(), {"status": "off", "url": "", "detail": ""})
         await asyncio.wait_for(process.wait(), 10)
 
-    async def test_problems_are_explained(self):
-        for script, text in ((self.READY.replace("Registered", "Failed") + "time.sleep(60)", "VPN"),
-                             ("sys.exit('429 Too Many Requests')", "подождать"),
-                             ("sys.exit(1)", "Не удалось создать ссылку")):
-            made = await self.run_fake(script, seconds=2)
-            self.assertEqual((made.status, made.url), ("problem", ""))
-            self.assertIn(text, made.detail)
+    async def test_lost_connection_is_restored(self):
+        made = await self.make(self.READY + "time.sleep(0.5)", "sys.exit(1)", self.READY + "time.sleep(60)")
+        await self.wait_for(lambda: made.status == "on")
+        await self.wait_for(lambda: "восстанавливаем" in made.detail)
+        self.assertEqual((made.status, made.url), ("on", "https://abc123.srv.us"))
+        await self.wait_for(lambda: made.detail == "")
+        self.assertEqual(len(self.commands), 3)
 
-    async def test_lost_connection_is_reported(self):
-        made = await self.run_fake(self.READY + "time.sleep(1)")
-        for _ in range(100):
-            if made.status == "problem":
-                break
-            await asyncio.sleep(0.05)
-        self.assertIn("прервалась", made.detail)
-
+    async def test_no_connection_is_explained(self):
+        made = await self.make("sys.exit('timeout')")
+        await self.wait_for(lambda: made.status == "problem")
+        self.assertIn("VPN", made.detail)
+        self.assertEqual(len(self.commands), tunnel.FIRST_ATTEMPTS)
 
 class AISetupTest(unittest.IsolatedAsyncioTestCase):
     """Автозагрузка ИИ против поддельной Ollama и поддельного сайта с архивом."""

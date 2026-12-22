@@ -75,6 +75,7 @@ def wait_for(text: str, seconds: int = 60) -> tuple[int, int]:
                 return place
         time.sleep(1)
     shot("не-нашли")
+    print(adb("logcat", "-d", "-b", "crash,main", "-t", "400", "*:E").decode("utf-8", "replace")[-6000:])
     raise SystemExit(f"На экране нет «{text}». Есть: {[n[0] for n in nodes() if n[0]]}")
 
 
