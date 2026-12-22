@@ -33,7 +33,7 @@ function joinPage(root) {
     class: "code-input", value: new URLSearchParams(location.search).get("code") ?? "",
   });
   const name = h("input", { name: "name", required: true, maxLength: 40, autocomplete: "off" });
-  const about = autoGrow(h("textarea", { name: "about", rows: 3, maxLength: 1000 }));
+  const about = autoGrow(h("textarea", { name: "about", rows: 2, maxLength: 1000 }));
   const party = h("p", { class: "hint", role: "status" });
   const button = h("button", { class: "primary wide" }, "Войти в партию");
 

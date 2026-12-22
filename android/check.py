@@ -133,6 +133,8 @@ shot("2-вход")
 type_into(0, session["code"])
 type_into(1, "Anna")
 wait_for("Серая Гавань")
+adb("shell", "input", "swipe", "300", "900", "300", "300", "300")  # кнопка может быть ниже края экрана
+time.sleep(1)
 tap(wait_for("Войти в партию"))
 tap(wait_for("трактирщик"))
 wait_for("вас слушает")
