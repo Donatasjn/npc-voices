@@ -6,9 +6,7 @@
 
 import asyncio
 import ctypes
-import hashlib
 import json
-import logging
 import os
 import platform
 import shutil
@@ -23,39 +21,19 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+import downloads
 import llm
-
-log = logging.getLogger("npc")
+from downloads import GB, SetupError, gigabytes, need_space
 
 OLLAMA_VERSION = "0.40.25"
 OLLAMA_ZIP = f"https://github.com/ollama/ollama/releases/download/v{OLLAMA_VERSION}/ollama-windows-amd64.zip"
 OLLAMA_SHA256 = "200af8fb0c11526e1f35fff6302edd18908e571da77d30a228eeed49a73b0ec1"
 KNOWN_SIZES = {"qwen3.5:9b": 6_600_000_000}  # чтобы сразу показать полный размер, пока Ollama его не сообщила
 
-GB = 1_000_000_000
 PROGRAM_SPACE = 6 * GB  # архив и распакованная программа вместе
-ATTEMPTS = 6
-RETRY_PAUSE = 5
-CHUNK = 1 << 20
 
 # report(kind, title, detail, fraction): kind - loading или progress
 Report = Callable[..., None]
-
-
-class SetupError(Exception):
-    """ИИ подготовить не удалось; текст показывается мастеру."""
-
-
-def gigabytes(size: float) -> str:
-    return f"{size / GB:.1f}".replace(".", ",")
-
-
-def need_space(folder: Path, size: float) -> None:
-    free = shutil.disk_usage(folder).free
-    if free < size:
-        raise SetupError(
-            f"Не хватает места: нужно {gigabytes(size)} ГБ, на диске {folder.anchor} свободно {gigabytes(free)} ГБ."
-        )
 
 
 def spawn_outside_exe(command: list[str], env: dict) -> subprocess.Popen:
@@ -65,7 +43,7 @@ def spawn_outside_exe(command: list[str], env: dict) -> subprocess.Popen:
         ctypes.windll.kernel32.SetDllDirectoryW(None)
     try:
         return subprocess.Popen(
-            command, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
+            command, env=env, creationflags=downloads.NO_WINDOW,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     finally:
@@ -91,10 +69,7 @@ class AISetup:
     def close(self) -> None:
         """Останавливает Ollama, только если её запускали мы."""
         if self.process and self.process.poll() is None:
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(self.process.pid)], creationflags=subprocess.CREATE_NO_WINDOW,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
+            downloads.kill_tree(self.process.pid)
         self.process = None
 
     # --- программа ---
@@ -148,50 +123,14 @@ class AISetup:
         archive = self.folder / f"ollama-{OLLAMA_VERSION}.zip.part"
         done = archive.stat().st_size if archive.exists() else 0
         need_space(self.folder, PROGRAM_SPACE - done)
-        await self._retry(lambda: self._fetch(OLLAMA_ZIP, archive))
+        await downloads.with_retries(
+            lambda: downloads.fetch(OLLAMA_ZIP, archive, lambda got, total: self._show(1, "программа", got, total))
+        )
         self.report("loading", "Распаковываем ИИ…", "Шаг 1 из 2 почти готов.")
         await asyncio.to_thread(self._unpack, archive)
 
-    async def _retry(self, action) -> None:
-        for attempt in range(1, ATTEMPTS + 1):
-            try:
-                await action()
-                return
-            except (aiohttp.ClientError, TimeoutError) as error:
-                log.warning("Загрузка прервалась (%s из %s): %r", attempt, ATTEMPTS, error)
-                if attempt == ATTEMPTS:
-                    raise SetupError(
-                        "Не удаётся скачать ИИ. Проверьте интернет и повторите: загрузка продолжится с того же места."
-                    ) from error
-                await asyncio.sleep(RETRY_PAUSE)
-
-    async def _fetch(self, url: str, target: Path) -> None:
-        done = target.stat().st_size if target.exists() else 0
-        timeout = aiohttp.ClientTimeout(total=None, connect=30, sock_read=60)
-        async with (
-            aiohttp.ClientSession(timeout=timeout, trust_env=True) as http,
-            http.get(url, headers={"Range": f"bytes={done}-"} if done else {}) as response,
-        ):
-            if response.status == 416:  # файл уже скачан целиком
-                return
-            response.raise_for_status()
-            if response.status != 206:
-                done = 0  # сервер отдаёт файл сначала
-            total = done + (response.content_length or 0)
-            with open(target, "ab" if done else "wb") as file:
-                async for piece in response.content.iter_chunked(CHUNK):
-                    file.write(piece)
-                    done += len(piece)
-                    self._show(1, "программа", done, total)
-
     def _unpack(self, archive: Path) -> None:
-        digest = hashlib.sha256()
-        with open(archive, "rb") as file:
-            while piece := file.read(CHUNK):
-                digest.update(piece)
-        if digest.hexdigest() != OLLAMA_SHA256:
-            archive.unlink()
-            raise SetupError("Файл скачался с ошибкой. Повторите загрузку.")
+        downloads.check_sum(archive, OLLAMA_SHA256)
         fresh = self.folder / "ollama.new"
         shutil.rmtree(fresh, ignore_errors=True)
         with zipfile.ZipFile(archive) as package:
@@ -211,7 +150,7 @@ class AISetup:
         if size:
             need_space(Path(os.environ.get("OLLAMA_MODELS") or Path.home()), size + GB)
         self._show(2, "модель", 0, size)
-        await self._retry(lambda: self._pull_once(provider, size))
+        await downloads.with_retries(lambda: self._pull_once(provider, size))
 
     async def _pull_once(self, provider: llm.Ollama, expected: int) -> None:
         layers: dict[str, tuple[int, int]] = {}

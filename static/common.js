@@ -34,9 +34,10 @@ export function icon(name) {
 }
 
 export class ApiError extends Error {
-  constructor(status, message) {
+  constructor(status, message, data = {}) {
     super(message);
     this.status = status;
+    this.data = data;
   }
 }
 
@@ -49,11 +50,11 @@ export function makeApi(getToken, onUnauthorized) {
     try {
       response = await fetch(path, { method, headers, body: raw || body === undefined ? body : JSON.stringify(body) });
     } catch {
-      throw new ApiError(0, "Нет связи с компьютером мастера. Проверьте Wi-Fi.");
+      throw new ApiError(0, "Нет связи с компьютером мастера. Проверьте интернет или Wi-Fi.");
     }
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const error = new ApiError(response.status, data.error ?? `Ошибка сервера (${response.status}).`);
+      const error = new ApiError(response.status, data.error ?? `Ошибка сервера (${response.status}).`, data);
       if (response.status === 401) onUnauthorized?.(error);
       throw error;
     }

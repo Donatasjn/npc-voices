@@ -172,6 +172,7 @@ textarea { resize: vertical; line-height: 1.5; }
 .master-tools { flex: none; border-top: 1px solid var(--line); padding-top: 12px; background: var(--surface); }
 .master-tools > .hint { padding: 8px 16px 0; }
 .segments { display: flex; flex-wrap: wrap; gap: 8px; padding-inline: 16px; }
+.segments.flat { padding: 0; }
 .segments label { font-weight: 500; cursor: pointer; }
 .segments input { position: absolute; opacity: 0; }
 .segments span { display: flex; align-items: center; min-height: 44px; padding: 8px 16px; border: 1px solid var(--control-line); border-radius: 8px; }

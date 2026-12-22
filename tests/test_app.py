@@ -21,9 +21,11 @@ sys.path.insert(0, str(ROOT))
 
 import agent  # noqa: E402
 import ai_setup  # noqa: E402
+import downloads  # noqa: E402
 import importer  # noqa: E402
 import llm  # noqa: E402
 import server  # noqa: E402
+import tunnel  # noqa: E402
 from store import Store  # noqa: E402
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 20
@@ -209,6 +211,44 @@ class AppTest(AioHTTPTestCase):
         session, _ = await self.party()
         await self.join(session, "Аня")
         await self.call("POST", "/api/join", {"code": session["code"], "name": "АНЯ"}, token="", status=409)
+
+    async def test_return_needs_master_consent(self):
+        session, _ = await self.party()
+        other, _ = await self.party()
+        token = await self.join(session, "Аня")
+        body = {"code": session["code"], "name": "аня"}
+        taken = await self.call("POST", "/api/join", body, token="", status=409)
+        self.assertTrue(taken["taken"])
+        for allow, expected in ((False, "denied"), (True, "allowed")):
+            asked = await self.call("POST", "/api/return", body, token="")
+            path = f"/api/return/{asked['id']}"
+            self.assertEqual(await self.call("GET", path, token=""), {"status": "waiting"})
+            self.assertEqual((await self.call("GET", f"/api/m/sessions/{other['id']}"))["returns"], [])
+            [seen] = (await self.call("GET", f"/api/m/sessions/{session['id']}"))["returns"]
+            self.assertEqual(seen, {"id": asked["id"], "name": "Аня"})
+            await self.call("POST", f"/api/m/returns/{asked['id']}", {"allow": True}, token="", status=401)
+            await self.call("POST", f"/api/m/returns/{asked['id']}", {"allow": allow})
+            answer = await self.call("GET", path, token="")
+            self.assertEqual(answer["status"], expected)
+            self.assertEqual(answer.get("token"), token if allow else None)
+            self.assertEqual((await self.call("GET", path, token=""))["status"], "denied")  # только один раз
+
+    async def test_code_guessing_is_slowed_per_visitor(self):
+        session, _ = await self.party()
+
+        async def guess(code, who):
+            response = await self.client.get(f"/api/join/{code}", headers={"Cf-Connecting-Ip": who})
+            return response.status
+        misses = [await guess("AAAAAA", "1.1.1.1") for _ in range(server.JOIN_MISSES + 1)]
+        self.assertEqual(misses, [404] * server.JOIN_MISSES + [429])
+        self.assertEqual(await guess(session["code"], "1.1.1.1"), 429)
+        self.assertEqual(await guess(session["code"], "2.2.2.2"), 200)
+
+    async def test_party_has_player_limit(self):
+        session, _ = await self.party()
+        with unittest.mock.patch.object(server, "MAX_PLAYERS", 1):
+            await self.join(session, "Аня")
+            await self.call("POST", "/api/join", {"code": session["code"], "name": "Лев"}, token="", status=409)
 
     async def test_import_reports_bad_files_and_hides_new_npcs(self):
         session, _ = await self.party()
@@ -431,6 +471,61 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             await self.collect(llm.Ollama("http://127.0.0.1:9", "m"))
 
 
+class TunnelTest(unittest.IsolatedAsyncioTestCase):
+    """Вместо cloudflared - маленькая программа на Python, которая печатает то же самое."""
+
+    async def run_fake(self, script, seconds=5):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        made = tunnel.Tunnel(folder)
+        self.addCleanup(made.stop)
+        real = asyncio.create_subprocess_exec
+
+        async def fake(*_, **options):
+            return await real(sys.executable, "-c", "import sys,time\n" + script, **options)
+
+        async def no_wait(_):
+            return None
+        with (unittest.mock.patch.object(tunnel.asyncio, "create_subprocess_exec", fake),
+              unittest.mock.patch.object(tunnel, "CONNECT_SECONDS", seconds),
+              unittest.mock.patch.object(made, "_wait_for_dns", no_wait),
+              unittest.mock.patch.object(made, "_program", unittest.mock.AsyncMock(return_value=Path("x")))):
+            made.start(8000)
+            self.assertEqual(made.view()["status"], "starting")
+            for _ in range(200):
+                if made.status != "starting":
+                    break
+                await asyncio.sleep(0.05)
+        return made
+
+    READY = ("print('INF | https://api.trycloudflare.com |\\nINF | https://two-words.trycloudflare.com |\\n'"
+             "'INF Registered tunnel connection connIndex=0', file=sys.stderr, flush=True)\n")
+
+    async def test_link_appears_and_disappears(self):
+        made = await self.run_fake(self.READY + "time.sleep(60)")
+        self.assertEqual(made.view(), {"status": "on", "url": "https://two-words.trycloudflare.com", "detail": ""})
+        process = made._process
+        made.stop()
+        self.assertEqual(made.view()["status"], "off")
+        await asyncio.wait_for(process.wait(), 10)
+
+    async def test_problems_are_explained(self):
+        for script, text in ((self.READY.replace("Registered", "Failed") + "time.sleep(60)", "VPN"),
+                             ("sys.exit('429 Too Many Requests')", "подождать"),
+                             ("sys.exit(1)", "Не удалось создать ссылку")):
+            made = await self.run_fake(script, seconds=2)
+            self.assertEqual((made.status, made.url), ("problem", ""))
+            self.assertIn(text, made.detail)
+
+    async def test_lost_connection_is_reported(self):
+        made = await self.run_fake(self.READY + "time.sleep(1)")
+        for _ in range(100):
+            if made.status == "problem":
+                break
+            await asyncio.sleep(0.05)
+        self.assertIn("прервалась", made.detail)
+
+
 class AISetupTest(unittest.IsolatedAsyncioTestCase):
     """Автозагрузка ИИ против поддельной Ollama и поддельного сайта с архивом."""
 
@@ -450,9 +545,10 @@ class AISetupTest(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.fake.close)
         self.url = str(self.fake.make_url("")).rstrip("/")
         self.ollama = llm.Ollama(self.url, "m")
-        patch = unittest.mock.patch.multiple(ai_setup, RETRY_PAUSE=0, OLLAMA_ZIP=self.url + "/ollama.zip")
-        patch.start()
-        self.addCleanup(patch.stop)
+        patch = unittest.mock.patch.object(ai_setup, "OLLAMA_ZIP", self.url + "/ollama.zip")
+        for item in (patch, unittest.mock.patch.object(downloads, "RETRY_PAUSE", 0)):
+            item.start()
+            self.addCleanup(item.stop)
 
     async def tags(self, _):
         return web.json_response({"models": [{"name": name} for name in self.models]})

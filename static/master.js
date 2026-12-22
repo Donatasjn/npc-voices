@@ -20,35 +20,86 @@ const api = makeApi(() => localStorage.getItem(KEY), (error) => {
 const areaInput = (value, rows = 3, props = {}) => autoGrow(h("textarea", { rows, value: value ?? "", ...props }));
 
 // --- ссылки и приглашения ---
-async function shareDialog(title, note, pathFor, extra) {
+const WAYS = {
+  wifi: ["Рядом, по Wi-Fi", "Телефон должен быть в той же сети Wi-Fi, что и компьютер."],
+  net: ["Через интернет", "Откроется из любого места. Ссылка работает, пока запущено приложение, в следующий раз она будет новой."],
+};
+
+/** Окно со ссылкой и QR-кодом. Способ выбирает мастер: домашняя сеть или интернет. */
+async function shareDialog(title, note, path, extra) {
   const { lan } = await api("GET", "/api/m/state");
-  const local = ["localhost", "127.0.0.1"].includes(location.hostname);
-  const bases = local && lan.length ? lan : [location.origin];
-  const link = h("input", { readOnly: true, "aria-label": "Ссылка" });
-  const image = h("img", { class: "qr", alt: "QR-код со ссылкой" });
-  async function draw(base) {
-    link.value = base + pathFor;
-    image.src = (await api("POST", "/api/m/qr", { text: link.value })).image;
+  let tunnel = await api("GET", "/api/m/tunnel");
+  const body = h("div", { class: "stack" });
+  let way = tunnel.status === "on" ? "net" : "wifi";
+  let watcher;
+
+  function linkView(bases, ...more) {
+    const link = h("input", { readOnly: true, "aria-label": "Ссылка" });
+    const image = h("img", { class: "qr", alt: "QR-код со ссылкой" });
+    const draw = (base) => busy(copy, async () => {
+      link.value = base + path;
+      image.src = (await api("POST", "/api/m/qr", { text: link.value })).image;
+    });
+    const copy = h("button", { type: "button", onclick: () => copyText(link.value, link) }, "Скопировать");
+    draw(bases[0]);
+    return [image, h("div", { class: "row" }, link, copy),
+      bases.length > 1 && field("Адрес компьютера",
+        h("select", { onchange: (event) => draw(event.target.value) }, ...bases.map((base) => h("option", { value: base }, base))),
+        "Если ссылка не открывается, выберите другой адрес."),
+      ...more].filter(Boolean);
   }
-  await draw(bases[0]);
-  const choice = bases.length > 1 && field("Адрес компьютера",
-    h("select", { onchange: (event) => draw(event.target.value) }, ...bases.map((base) => h("option", { value: base }, base))),
-    "Если ссылка не открывается, выберите другой адрес.");
-  openDialog(title,
-    h("p", {}, note), extra, image,
-    h("div", { class: "row" }, link, h("button", { type: "button", onclick: () => copyText(link.value, link) }, "Скопировать")),
-    choice);
+
+  async function switchTunnel(on) {
+    tunnel = await api("POST", "/api/m/tunnel", { on });
+    draw();
+  }
+
+  function netView() {
+    if (tunnel.status === "on") {
+      return linkView([tunnel.url],
+        h("button", { class: "danger-text", type: "button", onclick: (event) => busy(event.target, () => switchTunnel(false)) }, "Выключить доступ через интернет"));
+    }
+    if (tunnel.status === "starting") {
+      return [h("div", { class: "notice" }, h("span", {}, tunnel.detail)), h("div", { class: "dots" }, h("i"), h("i"), h("i"))];
+    }
+    const start = (label) => h("button", { class: "primary", type: "button", onclick: (event) => busy(event.target, () => switchTunnel(true)) }, label);
+    if (tunnel.status === "problem") return [h("div", { class: "notice error" }, h("span", {}, tunnel.detail)), start("Попробовать снова")];
+    return [
+      h("p", {}, "Программа создаст временную защищённую ссылку через сервис Cloudflare. Давайте её только тем, кого зовёте в игру."),
+      start("Включить доступ через интернет"),
+    ];
+  }
+
+  function draw() {
+    watcher?.stop();
+    watcher = undefined;
+    const wifi = lan.length ? lan : [location.origin];
+    body.replaceChildren(h("p", { class: "hint" }, WAYS[way][1]), ...(way === "wifi" ? linkView(wifi) : netView()));
+    if (way === "net" && tunnel.status !== "off") {
+      const before = JSON.stringify(tunnel);
+      watcher = poll(async () => {
+        tunnel = await api("GET", "/api/m/tunnel");
+        if (JSON.stringify(tunnel) !== before) draw();
+      }, 1500);
+    }
+  }
+
+  const switcher = h("div", { class: "segments flat", role: "radiogroup", "aria-label": "Как подключиться" },
+    ...Object.entries(WAYS).map(([key, [label]]) => h("label", {},
+      h("input", { type: "radio", name: "way", checked: key === way, onchange: () => { way = key; draw(); } }),
+      h("span", {}, label))));
+  draw();
+  openDialog(title, note && h("p", {}, note), extra, switcher, body).addEventListener("close", () => watcher?.stop());
 }
 
 const invite = (session) => shareDialog("Пригласить игроков",
-  "Игроки должны быть в той же сети Wi-Fi. Пусть наведут камеру на код или откроют ссылку.",
+  "Пусть игроки наведут камеру на QR-код или откроют ссылку: игра сразу откроется в браузере.",
   `/?code=${session.code}`,
   h("p", { class: "party-code" }, session.code));
 
 const masterOnPhone = () => shareDialog("Открыть мастерскую на телефоне",
   "Эта ссылка даёт полный доступ мастера. Игрокам её не показывайте.",
   `/master#key=${localStorage.getItem(KEY)}`);
-
 // --- список партий ---
 async function homePage(root) {
   const state = await api("GET", "/api/m/state");
@@ -95,6 +146,7 @@ async function sessionPage(root, id, tab = "") {
     }),
   });
   const title = h("h1");
+  const knocking = h("div", { class: "stack", role: "status" });
   const body = h("div", { class: "stack" });
   root.append(
     h("header", { class: "bar" },
@@ -104,7 +156,26 @@ async function sessionPage(root, id, tab = "") {
         h("button", { class: "primary", type: "button", onclick: (event) => busy(event.target, () => invite(data.session)) }, "Пригласить игроков"))),
     h("nav", { class: "tabs", "aria-label": "Разделы партии" }, ...TABS.map(([key, label]) =>
       h("a", { href: `#/s/${id}${key && `/${key}`}`, "aria-current": key === tab ? "page" : undefined }, label))),
-    h("main", { class: "page" }, body));
+    h("main", { class: "page" }, knocking, body));
+
+  let known = "";
+  function drawReturns() {
+    const snapshot = JSON.stringify(data.returns);
+    if (snapshot === known) return;
+    known = snapshot;
+    knocking.replaceChildren(...data.returns.map(({ id: key, name }) => {
+      const answer = (allow) => (event) => busy(event.target, async () => {
+        await api("POST", `/api/m/returns/${key}`, { allow });
+        await loop.now();
+        await loop.now();
+      });
+      return h("div", { class: "notice" },
+        h("span", {}, `${name} просится обратно в партию. Убедитесь, что это тот самый игрок: он увидит прежние разговоры.`),
+        h("div", { class: "row" },
+          h("button", { type: "button", onclick: answer(true) }, "Впустить"),
+          h("button", { type: "button", onclick: answer(false) }, "Отказать")));
+    }));
+  }
 
   const draw = { "": npcsTab, chats: chatsTab, players: playersTab, party: partyTab }[tab];
   let drawn = "";
@@ -113,6 +184,7 @@ async function sessionPage(root, id, tab = "") {
     title.textContent = data.session.name;
     paused.textContent = data.session.paused ? "Продолжить разговоры" : "Поставить на паузу";
     paused.classList.toggle("warn", Boolean(data.session.paused));
+    drawReturns();
     const snapshot = JSON.stringify(data);
     // Форму партии перерисовывать нельзя: мастер может в ней печатать.
     if (snapshot === drawn || (tab === "party" && drawn)) return;

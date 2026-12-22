@@ -47,6 +47,31 @@ function joinPage(root) {
   code.addEventListener("input", preview);
   preview();
 
+  const taken = h("div", { role: "status" });
+  let waiting;
+  function enter(token) {
+    localStorage.setItem(TOKEN, token);
+    history.replaceState(null, "", "/#/");
+    show();
+  }
+  function offerReturn() {
+    taken.replaceChildren(h("div", { class: "notice" },
+      h("span", {}, `Герой «${name.value.trim()}» уже есть в партии. Если это вы, мастер впустит вас обратно. Если нет, выберите другое имя.`),
+      h("button", { type: "button", onclick: (event) => busy(event.target, askReturn) }, "Это я, попросить мастера")));
+  }
+  async function askReturn() {
+    const { id } = await api("POST", "/api/return", { code: code.value, name: name.value });
+    taken.replaceChildren(h("div", { class: "notice" }, "Просьба отправлена. Ждём, пока мастер вас впустит…"));
+    waiting?.stop();
+    waiting = poll(async () => {
+      const answer = await api("GET", `/api/return/${id}`);
+      if (answer.status === "waiting") return;
+      waiting.stop();
+      if (answer.status === "allowed") enter(answer.token);
+      else taken.replaceChildren(h("div", { class: "notice error" }, "Мастер вас не впустил или просьба устарела. Спросите у него и попробуйте снова."));
+    }, 2000);
+  }
+
   root.append(h("main", { class: "page narrow" },
     h("h1", {}, "Поговорите с персонажами"),
     h("p", { class: "lead" }, "Введите код партии от мастера и назовите своего героя."),
@@ -55,19 +80,24 @@ function joinPage(root) {
       onsubmit: (event) => {
         event.preventDefault();
         busy(button, async () => {
-          const { token } = await api("POST", "/api/join", { code: code.value, name: name.value, about: about.value });
-          localStorage.setItem(TOKEN, token);
-          history.replaceState(null, "", "/#/");
-          show();
+          waiting?.stop();
+          taken.replaceChildren();
+          try {
+            enter((await api("POST", "/api/join", { code: code.value, name: name.value, about: about.value })).token);
+          } catch (error) {
+            if (!error.data?.taken) throw error;
+            offerReturn();
+          }
         });
       },
     },
     field("Код партии", code), party,
     field("Имя вашего героя", name),
     field("Что в нём видно со стороны (необязательно)", about, "Например: дворф-жрец в потёртой кольчуге, хромает. Персонажи будут это учитывать."),
-    button)));
+    taken, button)));
   if (code.value) name.focus();
   else code.focus();
+  return () => waiting?.stop();
 }
 
 function listPage(root) {

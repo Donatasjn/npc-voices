@@ -9,6 +9,7 @@ import os
 import socket
 import sys
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,10 +19,12 @@ from aiohttp import web
 import agent
 import importer
 import llm
-from ai_setup import AISetup, SetupError
-from store import NPC_TEXT_FIELDS, Store
+from ai_setup import AISetup
+from downloads import SetupError
+from store import NPC_TEXT_FIELDS, Store, new_id
+from tunnel import Tunnel
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 STATIC = Path(__file__).parent / "static"
 # Не рядом с кодом: папка проекта может лежать в облаке, а здесь переписка и ключ API.
 DATA_DIR = Path(os.environ.get("NPC_DATA_DIR") or Path.home() / ".npc-voices")
@@ -30,6 +33,9 @@ PORTS = range(8000, 8010)
 MAX_UPLOAD = 25_000_000
 MAX_AVATAR = 5_000_000
 MAX_MESSAGE = 2000
+MAX_PLAYERS = 40
+JOIN_MISSES = 10  # столько раз в минуту можно ошибиться с кодом партии
+RETURN_SECONDS = 600  # столько живёт просьба вернуться в партию
 DEFAULT_PROVIDER = "ollama"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = os.environ.get("NPC_MODEL", "qwen3.5:9b")
@@ -142,18 +148,31 @@ class Talk:
         }
 
 
+@dataclass
+class Return:
+    """Просьба игрока вернуться под своим именем: у него новый телефон или сменился адрес игры."""
+
+    session_id: str
+    player: dict
+    created: float
+    status: str = "waiting"  # waiting, allowed, denied
+
+
 STORE = web.AppKey("store", Store)
 TALK = web.AppKey("talk", Talk)
 PORT = web.AppKey("port", dict)
 AI_WANTED = web.AppKey("ai_wanted", asyncio.Event)
+TUNNEL = web.AppKey("tunnel", Tunnel)
+MISSES = web.AppKey("misses", dict)
+RETURNS = web.AppKey("returns", dict)
 routes = web.RouteTableDef()
 
 
 # --- общие помощники ---
-def fail(status: int, message: str) -> web.HTTPException:
+def fail(status: int, message: str, **extra) -> web.HTTPException:
     classes = {400: web.HTTPBadRequest, 401: web.HTTPUnauthorized, 404: web.HTTPNotFound,
-               409: web.HTTPConflict, 413: web.HTTPRequestEntityTooLarge}
-    body = {"text": web.json_response({"error": message}).text, "content_type": "application/json"}
+               409: web.HTTPConflict, 413: web.HTTPRequestEntityTooLarge, 429: web.HTTPTooManyRequests}
+    body = {"text": web.json_response({"error": message, **extra}).text, "content_type": "application/json"}
     if status == 413:
         return web.HTTPRequestEntityTooLarge(max_size=MAX_UPLOAD, actual_size=MAX_UPLOAD, **body)
     return classes[status](**body)
@@ -246,27 +265,107 @@ async def avatar(request: web.Request) -> web.Response:
 
 
 # --- вход игрока ---
+def visitor(request: web.Request) -> str:
+    """Адрес посетителя. Через интернет все приходят от cloudflared, настоящий адрес он кладёт в заголовок."""
+    if request.remote in ("127.0.0.1", "::1"):
+        return request.headers.get("Cf-Connecting-Ip", request.remote)
+    return request.remote or ""
+
+
+def session_by_code(request: web.Request, code: str) -> dict:
+    """Ищет партию и не даёт подбирать код перебором."""
+    misses, who, now = request.app[MISSES], visitor(request), time.monotonic()
+    for key in [key for key, times in misses.items() if times[-1] < now - 60]:
+        del misses[key]
+    recent = [moment for moment in misses.get(who, []) if moment > now - 60]
+    if len(recent) >= JOIN_MISSES:
+        raise fail(429, "Слишком много неверных кодов. Подождите минуту.")
+    session = request.app[STORE].session_by_code(code)
+    if not session:
+        misses[who] = [*recent, now]
+        raise fail(404, "Партия с таким кодом не найдена. Проверьте код у мастера.")
+    return session
+
+
 @routes.get("/api/join/{code}")
 async def join_preview(request: web.Request) -> web.Response:
-    session = request.app[STORE].session_by_code(request.match_info["code"])
-    if not session:
-        raise fail(404, "Партия с таким кодом не найдена.")
-    return web.json_response({"name": session["name"]})
+    return web.json_response({"name": session_by_code(request, request.match_info["code"])["name"]})
 
 
 @routes.post("/api/join")
 async def join(request: web.Request) -> web.Response:
     store = request.app[STORE]
     data = await read_json(request)
-    session = store.session_by_code(text_field(data, "code", 20, "Введите код партии."))
-    if not session:
-        raise fail(404, "Партия с таким кодом не найдена. Проверьте код у мастера.")
+    session = session_by_code(request, text_field(data, "code", 20, "Введите код партии."))
     name = text_field(data, "name", 40, "Введите имя персонажа.")
     if store.name_taken(session["id"], name):
-        raise fail(409, "Это имя уже занято. Если это вы, попросите у мастера ссылку для возврата.")
+        raise fail(409, "Герой с таким именем уже есть в партии.", taken=True)
+    if len(store.players(session["id"])) >= MAX_PLAYERS:
+        raise fail(409, "В партии больше нет мест. Скажите мастеру.")
     player = store.create_player(session["id"], name, text_field(data, "about", 1000))
     return web.json_response({"token": player["token"]})
 
+
+def fresh_returns(app: web.Application) -> dict[str, Return]:
+    returns = app[RETURNS]
+    for key in [key for key, item in returns.items() if item.created < time.monotonic() - RETURN_SECONDS]:
+        del returns[key]
+    return returns
+
+
+@routes.post("/api/return")
+async def ask_return(request: web.Request) -> web.Response:
+    data = await read_json(request)
+    session = session_by_code(request, text_field(data, "code", 20, "Введите код партии."))
+    name = text_field(data, "name", 40, "Введите имя персонажа.").casefold()
+    player = next((p for p in request.app[STORE].players(session["id"]) if p["name"].casefold() == name), None)
+    if not player:
+        raise fail(404, "Героя с таким именем в партии нет.")
+    returns = fresh_returns(request.app)
+    for key in [key for key, item in returns.items() if item.player["id"] == player["id"]]:
+        del returns[key]
+    key = new_id()
+    returns[key] = Return(session["id"], player, time.monotonic())
+    return web.json_response({"id": key})
+
+
+@routes.get("/api/return/{id}")
+async def check_return(request: web.Request) -> web.Response:
+    returns = fresh_returns(request.app)
+    item = returns.get(request.match_info["id"])
+    if not item:
+        return web.json_response({"status": "denied"})
+    if item.status == "waiting":
+        return web.json_response({"status": "waiting"})
+    del returns[request.match_info["id"]]  # вход выдаётся один раз
+    player = request.app[STORE].player(item.player["id"])
+    if item.status == "allowed" and player:
+        return web.json_response({"status": "allowed", "token": player["token"]})
+    return web.json_response({"status": "denied"})
+
+
+@routes.post("/api/m/returns/{id}")
+async def answer_return(request: web.Request) -> web.Response:
+    item = fresh_returns(request.app).get(request.match_info["id"])
+    if item:
+        item.status = "allowed" if (await read_json(request)).get("allow") is True else "denied"
+    return web.json_response({})
+
+
+# --- мастер: доступ через интернет ---
+@routes.get("/api/m/tunnel")
+async def tunnel_view(request: web.Request) -> web.Response:
+    return web.json_response(request.app[TUNNEL].view())
+
+
+@routes.post("/api/m/tunnel")
+async def tunnel_switch(request: web.Request) -> web.Response:
+    tunnel = request.app[TUNNEL]
+    if (await read_json(request)).get("on") is True:
+        tunnel.start(request.app[PORT].get("port", PORTS[0]))
+    else:
+        tunnel.stop()
+    return web.json_response(tunnel.view())
 
 # --- игрок ---
 def public_npc(npc: dict) -> dict:
@@ -379,9 +478,13 @@ async def session_view(request: web.Request) -> web.Response:
         chat["status"] = (
             "thinking" if key in talk.jobs else "stuck" if chat["kind"] == "player" else "idle"
         )
+    returns = [
+        {"id": key, "name": item.player["name"]} for key, item in fresh_returns(request.app).items()
+        if item.status == "waiting" and item.session_id == session["id"]
+    ]
     return web.json_response({
         "session": session, "npcs": store.npcs(session["id"]),
-        "players": store.players(session["id"]), "chats": chats,
+        "players": store.players(session["id"]), "chats": chats, "returns": returns,
     })
 
 
@@ -584,12 +687,16 @@ def make_app(store: Store, provider=None) -> web.Application:
     app[TALK] = Talk(store, provider)
     app[PORT] = {}
     app[AI_WANTED] = asyncio.Event()
+    app[TUNNEL] = Tunnel(DATA_DIR)
+    app[MISSES] = {}
+    app[RETURNS] = {}
     app.add_routes(routes)
     app.router.add_static("/static", STATIC)
     app.on_response_prepare.append(add_headers)
 
     async def shutdown(app: web.Application) -> None:
         app[TALK].stop()
+        app[TUNNEL].stop()
         store.close()
 
     app.on_cleanup.append(shutdown)
