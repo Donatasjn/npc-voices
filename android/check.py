@@ -95,7 +95,11 @@ def scroll_down() -> None:
 
 
 def type_into(field: int, text: str) -> None:
-    edits = [place for _, kind, place in nodes() if kind == "android.widget.EditText"]
+    for _ in range(20):
+        edits = [place for _, kind, place in nodes() if kind == "android.widget.EditText"]
+        if len(edits) > field:
+            break
+        time.sleep(1)  # экран перерисовывался, список элементов пришёл неполным
     tap(edits[field])
     adb("shell", "input", "text", text)
     time.sleep(1)
