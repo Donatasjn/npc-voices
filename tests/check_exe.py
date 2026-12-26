@@ -51,8 +51,12 @@ if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ["GITHUB_REF_NAME"] 
 with sqlite3.connect(folder / "data.db") as db:
     [key] = db.execute("SELECT value FROM settings WHERE key = 'master_key'").fetchone()
 
-if not running("msedgewebview2.exe"):
-    raise SystemExit("Окно программы не открылось")
+for _ in range(60):
+    if running("msedgewebview2.exe"):
+        break
+    time.sleep(1)
+else:
+    raise SystemExit(f"Окно программы не открылось\n{(folder / 'log.txt').read_text('utf-8')}")
 if request("/api/m/ai", key)["status"] != "missing":
     raise SystemExit("На чистом компьютере программа должна сказать, что ИИ ещё не скачан")
 print("окно открыто, ИИ не скачан", flush=True)

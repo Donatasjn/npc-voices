@@ -59,7 +59,7 @@ html { background: var(--bg); }
 body {
   margin: 0; min-height: 100vh; color: var(--text);
   background: radial-gradient(120% 420px at 50% -120px, var(--glow), transparent) no-repeat;
-  font: 18px/1.45 var(--body); font-variant-numeric: lining-nums;
+  font: 18px/1.45 var(--body);
   overflow-wrap: anywhere;
 }
 h1, h2, h3, p { margin: 0; }

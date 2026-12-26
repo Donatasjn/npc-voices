@@ -84,6 +84,14 @@ def tap(place: tuple[int, int]) -> None:
     time.sleep(1)
 
 
+def scroll_down() -> None:
+    """Ведём палец по середине: от самого края Android уходит на рабочий стол."""
+    width, height = map(int, re.findall(rb"(\d+)x(\d+)", adb("shell", "wm", "size"))[-1])
+    x, low, high = str(width // 2), str(height * 7 // 10), str(height * 3 // 10)
+    adb("shell", "input", "swipe", x, low, x, high, "400")
+    time.sleep(1)
+
+
 def type_into(field: int, text: str) -> None:
     edits = [place for _, kind, place in nodes() if kind == "android.widget.EditText"]
     tap(edits[field])
@@ -149,8 +157,7 @@ wait_for("Имя вашего героя")
 wait_for("Серая Гавань")
 type_into(1, "Anna")
 shot("2-вход")
-adb("shell", "input", "swipe", "300", "900", "300", "300", "300")  # кнопка может быть ниже края экрана
-time.sleep(1)
+scroll_down()  # кнопка может быть ниже края экрана
 tap(wait_for("Войти в партию"))
 tap(wait_for("трактирщик"))
 wait_for("вас слушает")
