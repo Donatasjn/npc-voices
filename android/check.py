@@ -99,6 +99,15 @@ def type_into(field: int, text: str) -> None:
     tap(edits[field])
     adb("shell", "input", "text", text)
     time.sleep(1)
+
+
+def type_code(code: str) -> None:
+    """Первый экран: после шестого знака поиск начинается сам и сам прячет клавиатуру."""
+    type_into(0, code)
+
+
+def type_on_page(field: int, text: str) -> None:
+    type_into(field, text)
     if b"mInputShown=true" in adb("shell", "dumpsys", "input_method"):
         adb("shell", "input", "keyevent", "111")  # Esc прячет клавиатуру, а без неё сработал бы как «Назад»
         time.sleep(1)
@@ -148,7 +157,7 @@ adb("install", "-r", APK)
 launch()
 wait_for("Введите код партии")
 shot("1-первый-экран")
-type_into(0, "ABC234")
+type_code("ABC234")
 wait_for("Партия не нашлась")
 
 # Партия рядом: телефон находит компьютер по коду в той же сети.
@@ -156,16 +165,16 @@ near = run_server(8000, internet=False)
 master(near, f"/api/m/sessions/{near['id']}/npcs", {"name": "Борин", "role": "трактирщик", "visible": True})
 launch()
 wait_for("Введите код партии")
-type_into(0, near["code"])
+type_code(near["code"])
 wait_for("Имя вашего героя")
 wait_for("Серая Гавань")
-type_into(1, "Anna")
+type_on_page(1, "Anna")
 shot("2-вход")
 scroll_down()  # кнопка может быть ниже края экрана
 tap(wait_for("Войти в партию"))
 tap(wait_for("трактирщик"))
 wait_for("вас слушает")
-type_into(0, "Hello")
+type_on_page(0, "Hello")
 tap(wait_for("Отправить"))
 wait_for("пять серебряных")
 shot("3-разговор")
@@ -187,7 +196,7 @@ shot("5-сканер")
 far = run_server(8123, internet=True)
 launch()
 wait_for("Введите код партии")
-type_into(0, far["code"])
+type_code(far["code"])
 wait_for("Имя вашего героя")
 wait_for("Дальний Берег")
 shot("6-через-интернет")
