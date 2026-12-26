@@ -92,47 +92,63 @@ def type_into(field: int, text: str) -> None:
     time.sleep(1)
 
 
-def run_server(store_ready: threading.Event, shared: dict) -> None:
+def run_server(port: int, internet: bool) -> dict:
+    """Сервер мастера в фоновом потоке. С internet ждёт, пока загорятся маяки партий."""
+    ready, shared = threading.Event(), {"port": port}
+
     async def main() -> None:
         store = Store(":memory:")
-        shared["key"] = store.master_key()
-        runner = web.AppRunner(server.make_app(store, Echo()), access_log=None)
+        shared["key"], party = store.master_key(), store.create_session("Дальний Берег" if internet else "Серая Гавань", "")
+        shared["code"], shared["id"] = party["code"], party["id"]
+        app = server.make_app(store, Echo())
+        app[server.PORT]["port"] = port
+        runner = web.AppRunner(app, access_log=None)
         await runner.setup()
-        await web.TCPSite(runner, "0.0.0.0", 8000).start()
-        store_ready.set()
+        await web.TCPSite(runner, "0.0.0.0", port).start()
+        if internet:
+            app[server.INTERNET].start(port, server.party_codes(store))
+            links = [app[server.INTERNET].link, *app[server.INTERNET].beacons.values()]
+            while any(link.status != "on" for link in links):
+                await asyncio.sleep(0.5)
+        ready.set()
         await asyncio.Event().wait()
 
-    asyncio.run(main())
+    threading.Thread(target=lambda: asyncio.run(main()), daemon=True).start()
+    if not ready.wait(60):
+        raise SystemExit("Сервер не запустился")
+    return shared
 
-
-def master(key: str, path: str, body: dict) -> dict:
+def master(shared: dict, path: str, body: dict) -> dict:
     request = urllib.request.Request(
-        "http://127.0.0.1:8000" + path, json.dumps(body).encode(),
-        {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        f"http://127.0.0.1:{shared['port']}{path}", json.dumps(body).encode(),
+        {"Authorization": f"Bearer {shared['key']}", "Content-Type": "application/json"},
     )
     with urllib.request.urlopen(request, timeout=10) as response:
         return json.load(response)
 
 
+def launch() -> None:
+    adb("shell", "am", "force-stop", PACKAGE)
+    adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
+
+
 adb("install", "-r", APK)
-adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
-wait_for("Игра не найдена")
-shot("1-не-найдена")
+launch()
+wait_for("Введите код партии")
+shot("1-первый-экран")
+type_into(0, "ABC234")
+wait_for("Партия не нашлась")
 
-ready, shared = threading.Event(), {}
-threading.Thread(target=run_server, args=(ready, shared), daemon=True).start()
-if not ready.wait(20):
-    raise SystemExit("Сервер не запустился")
-session = master(shared["key"], "/api/m/sessions", {"name": "Серая Гавань"})
-master(shared["key"], f"/api/m/sessions/{session['id']}/npcs",
-       {"name": "Борин", "role": "трактирщик", "visible": True})
-
-tap(wait_for("Искать снова"))
-wait_for("Код партии")
-shot("2-вход")
-type_into(0, session["code"])
-type_into(1, "Anna")
+# Партия рядом: телефон находит компьютер по коду в той же сети.
+near = run_server(8000, internet=False)
+master(near, f"/api/m/sessions/{near['id']}/npcs", {"name": "Борин", "role": "трактирщик", "visible": True})
+launch()
+wait_for("Введите код партии")
+type_into(0, near["code"])
+wait_for("Имя вашего героя")
 wait_for("Серая Гавань")
+type_into(1, "Anna")
+shot("2-вход")
 adb("shell", "input", "swipe", "300", "900", "300", "300", "300")  # кнопка может быть ниже края экрана
 time.sleep(1)
 tap(wait_for("Войти в партию"))
@@ -144,8 +160,24 @@ wait_for("пять серебряных")
 shot("3-разговор")
 
 # Вход сохраняется после перезапуска.
-adb("shell", "am", "force-stop", PACKAGE)
-adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/.MainActivity")
+launch()
+tap(wait_for("Вернуться: Серая Гавань"))
 wait_for("Anna")
-shot("4-после-перезапуска")
+shot("4-вернулись")
+
+# Сканер открывается и просит навести камеру.
+adb("shell", "pm", "grant", PACKAGE, "android.permission.CAMERA")
+launch()
+tap(wait_for("Сканировать QR-код"))
+wait_for("Наведите камеру")
+shot("5-сканер")
+
+# Партия далеко: в сети её нет, телефон вычисляет адрес маяка из кода и заходит через интернет.
+far = run_server(8123, internet=True)
+launch()
+wait_for("Введите код партии")
+type_into(0, far["code"])
+wait_for("Имя вашего героя")
+wait_for("Дальний Берег")
+shot("6-через-интернет")
 print("apk работает")

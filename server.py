@@ -1,15 +1,13 @@
 """Сервер «Голоса NPC»: мастер запускает его у себя, игроки заходят браузером с телефонов."""
 
 import asyncio
+import hashlib
 import hmac
-import ipaddress
-import json
 import logging
 import os
-import socket
-import sys
-import threading
+import secrets
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -17,14 +15,14 @@ import segno
 from aiohttp import web
 
 import agent
+import finder
 import importer
 import llm
-from ai_setup import AISetup
-from downloads import SetupError
+from ai_setup import AIKeeper
 from store import NPC_TEXT_FIELDS, Store, new_id
-from tunnel import Tunnel
+from tunnel import Internet
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 STATIC = Path(__file__).parent / "static"
 # Не рядом с кодом: папка проекта может лежать в облаке, а здесь переписка и ключ API.
 DATA_DIR = Path(os.environ.get("NPC_DATA_DIR") or Path.home() / ".npc-voices")
@@ -37,6 +35,8 @@ MAX_PLAYERS = 40
 # Столько раз в минуту можно ошибиться с кодом партии: одному телефону в сети Wi-Fi и всем гостям из интернета вместе.
 JOIN_MISSES = 10
 INTERNET_JOIN_MISSES = 30
+MIN_PASSWORD = 6
+PASSWORD_MISSES = 5  # в минуту, на всех вместе
 RETURN_SECONDS = 600  # столько живёт просьба вернуться в партию
 DEFAULT_PROVIDER = "ollama"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -163,8 +163,9 @@ class Return:
 STORE = web.AppKey("store", Store)
 TALK = web.AppKey("talk", Talk)
 PORT = web.AppKey("port", dict)
-AI_WANTED = web.AppKey("ai_wanted", asyncio.Event)
-TUNNEL = web.AppKey("tunnel", Tunnel)
+AI = web.AppKey("ai", AIKeeper)
+INTERNET = web.AppKey("internet", Internet)
+SEEN = web.AppKey("seen", dict)  # когда последний раз приходил запрос от игрока
 MISSES = web.AppKey("misses", dict)
 RETURNS = web.AppKey("returns", dict)
 routes = web.RouteTableDef()
@@ -172,7 +173,7 @@ routes = web.RouteTableDef()
 
 # --- общие помощники ---
 def fail(status: int, message: str, **extra) -> web.HTTPException:
-    classes = {400: web.HTTPBadRequest, 401: web.HTTPUnauthorized, 404: web.HTTPNotFound,
+    classes = {400: web.HTTPBadRequest, 401: web.HTTPUnauthorized, 403: web.HTTPForbidden, 404: web.HTTPNotFound,
                409: web.HTTPConflict, 413: web.HTTPRequestEntityTooLarge, 429: web.HTTPTooManyRequests}
     body = {"text": web.json_response({"error": message, **extra}).text, "content_type": "application/json"}
     if status == 413:
@@ -214,12 +215,13 @@ async def guard(request: web.Request, handler):
     if request.path.startswith("/api/m/"):
         key = request.app[STORE].master_key()
         if not hmac.compare_digest(bearer(request).encode(), key.encode()):
-            raise fail(401, "Нужна ссылка мастера. Возьмите её в окне сервера на компьютере.")
+            raise fail(401, "Войдите как мастер.")
     elif request.path.startswith("/api/p/"):
         player = request.app[STORE].player_by_token(bearer(request))
         if not player:
             raise fail(401, "Вы больше не в этой партии. Войдите снова.")
         request["player"] = player
+        request.app[SEEN]["player"] = time.monotonic()
     return await handler(request)
 
 
@@ -228,17 +230,6 @@ async def add_headers(request: web.Request, response: web.StreamResponse) -> Non
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers.setdefault("Cache-Control", "no-store" if request.path.startswith("/api/") else "no-cache")
-
-
-def lan_addresses() -> list[str]:
-    """Адреса компьютера в домашней сети. Сеть VPN (198.18.*) телефонам не видна, её пропускаем."""
-    home = [ipaddress.ip_network(net) for net in ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")]
-    try:
-        found = {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
-    except OSError:
-        return []
-    ranked = [(i, ip) for ip in found for i, net in enumerate(home) if ipaddress.ip_address(ip) in net]
-    return [ip for _, ip in sorted(ranked)]
 
 
 # --- страницы ---
@@ -267,19 +258,30 @@ async def avatar(request: web.Request) -> web.Response:
 
 
 # --- вход игрока ---
+def check_misses(app: web.Application, who: str, limit: int, message: str) -> None:
+    """Не даёт подбирать коды и пароли: после нескольких промахов просит подождать минуту."""
+    misses, now = app[MISSES], time.monotonic()
+    for key in list(misses):
+        misses[key] = [moment for moment in misses[key] if moment > now - 60]
+        if not misses[key]:
+            del misses[key]
+    if len(misses.get(who, [])) >= limit:
+        raise fail(429, message)
+
+
+def add_miss(app: web.Application, who: str) -> None:
+    app[MISSES].setdefault(who, []).append(time.monotonic())
+
+
 def session_by_code(request: web.Request, code: str) -> dict:
     """Ищет партию и не даёт подбирать код перебором."""
-    misses, who, now = request.app[MISSES], request.remote or "", time.monotonic()
+    who = request.remote or ""
     # Гости из интернета приходят через ssh на этом же компьютере, их адресов мы не знаем.
     limit = INTERNET_JOIN_MISSES if who in ("127.0.0.1", "::1") else JOIN_MISSES
-    for key in [key for key, times in misses.items() if times[-1] < now - 60]:
-        del misses[key]
-    recent = [moment for moment in misses.get(who, []) if moment > now - 60]
-    if len(recent) >= limit:
-        raise fail(429, "Слишком много неверных кодов. Подождите минуту.")
+    check_misses(request.app, who, limit, "Слишком много неверных кодов. Подождите минуту.")
     session = request.app[STORE].session_by_code(code)
     if not session:
-        misses[who] = [*recent, now]
+        add_miss(request.app, who)
         raise fail(404, "Партия с таким кодом не найдена. Проверьте код у мастера.")
     return session
 
@@ -287,6 +289,13 @@ def session_by_code(request: web.Request, code: str) -> dict:
 @routes.get("/api/join/{code}")
 async def join_preview(request: web.Request) -> web.Response:
     return web.json_response({"name": session_by_code(request, request.match_info["code"])["name"]})
+
+
+@routes.get("/api/where/{code}")
+async def where(request: web.Request) -> web.Response:
+    """Ответ маяка: главная ссылка игры, в которой есть партия с этим кодом."""
+    session_by_code(request, request.match_info["code"])
+    return web.json_response({"url": request.app[INTERNET].link.url})
 
 
 @routes.post("/api/join")
@@ -349,21 +358,92 @@ async def answer_return(request: web.Request) -> web.Response:
     return web.json_response({})
 
 
-# --- мастер: доступ через интернет ---
+# --- вход мастера ---
+def password_hash(password: str, salt: bytes) -> str:
+    return salt.hex() + ":" + hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1).hex()
+
+
+@routes.post("/api/master/login")
+async def master_login(request: web.Request) -> web.Response:
+    store = request.app[STORE]
+    password = text_field(await read_json(request), "password", 200, "Введите пароль мастера.")
+    saved = store.setting("password")
+    if not saved:
+        raise fail(409, "Пароль мастера ещё не задан. Его задают в настройках на компьютере мастера.")
+    check_misses(request.app, "master", PASSWORD_MISSES, "Слишком много попыток. Подождите минуту.")
+    salt = bytes.fromhex(saved.partition(":")[0])
+    if not hmac.compare_digest(await asyncio.to_thread(password_hash, password, salt), saved):
+        add_miss(request.app, "master")
+        raise fail(403, "Пароль не подошёл.")
+    return web.json_response({"key": store.master_key()})
+
+
+@routes.put("/api/m/password")
+async def set_password(request: web.Request) -> web.Response:
+    """Вместе с паролем меняется ключ: все остальные устройства выходят из мастерской."""
+    store = request.app[STORE]
+    password = text_field(await read_json(request), "password", 200)
+    if password and len(password) < MIN_PASSWORD:
+        raise fail(400, f"Нужно хотя бы {MIN_PASSWORD} знаков.")
+    hashed = await asyncio.to_thread(password_hash, password, secrets.token_bytes(16)) if password else ""
+    store.set_setting("password", hashed)
+    store.set_setting("master_key", "")
+    return web.json_response({"key": store.master_key()})
+
+
+# --- мастер: доступ через интернет, поиск игры, ИИ ---
+def party_codes(store: Store) -> list[str]:
+    return [session["code"] for session in store.sessions()]
+
+
+def sync_beacons(request: web.Request) -> None:
+    request.app[INTERNET].sync(own_port(request), party_codes(request.app[STORE]))
+
+
+def own_port(request: web.Request) -> int:
+    return request.app[PORT].get("port", PORTS[0])
+
+
 @routes.get("/api/m/tunnel")
 async def tunnel_view(request: web.Request) -> web.Response:
-    return web.json_response(request.app[TUNNEL].view())
+    return web.json_response(request.app[INTERNET].view())
 
 
 @routes.post("/api/m/tunnel")
 async def tunnel_switch(request: web.Request) -> web.Response:
-    tunnel, on = request.app[TUNNEL], (await read_json(request)).get("on") is True
+    internet, on = request.app[INTERNET], (await read_json(request)).get("on") is True
     request.app[STORE].set_setting("internet", "1" if on else "")  # помним выбор до следующего запуска
     if on:
-        tunnel.start(request.app[PORT].get("port", PORTS[0]))
+        internet.start(own_port(request), party_codes(request.app[STORE]))
     else:
-        tunnel.stop()
-    return web.json_response(tunnel.view())
+        internet.stop()
+    return web.json_response(internet.view())
+
+
+@routes.post("/api/m/find")
+async def find_game(request: web.Request) -> web.Response:
+    """Ищет чужую игру по коду. Доступно только своему окну: гостям незачем искать от нашего имени."""
+    code = text_field(await read_json(request), "code", 20, "Введите код партии.").upper()
+    if not finder.CODE.fullmatch(code):
+        raise fail(400, "В коде шесть букв и цифр, например K7MPQ2.")
+    if request.app[STORE].session_by_code(code):
+        return web.json_response({"url": ""})
+    url = await finder.find(code, own_port(request))
+    if not url:
+        raise fail(404, "Партия не нашлась. Проверьте код и что программа у мастера открыта. "
+                        "Если вы не в одной сети Wi-Fi, мастер должен включить доступ через интернет.")
+    return web.json_response({"url": url})
+
+
+@routes.get("/api/m/ai")
+async def ai_view(request: web.Request) -> web.Response:
+    return web.json_response(request.app[AI].state)
+
+
+@routes.post("/api/m/ai")
+async def ai_start(request: web.Request) -> web.Response:
+    request.app[AI].start()
+    return web.json_response(request.app[AI].state)
 
 # --- игрок ---
 def public_npc(npc: dict) -> dict:
@@ -451,11 +531,10 @@ def the_session(request: web.Request) -> dict:
 @routes.get("/api/m/state")
 async def master_state(request: web.Request) -> web.Response:
     store = request.app[STORE]
-    port = request.app[PORT].get("port", PORTS[0])
     return web.json_response({
         "sessions": store.sessions(),
-        "lan": [f"http://{ip}:{port}" for ip in lan_addresses()],
-        "provider": store.setting("provider", DEFAULT_PROVIDER),
+        "lan": [f"http://{ip}:{own_port(request)}" for ip in finder.lan_addresses()],
+        "has_password": bool(store.setting("password")),
     })
 
 
@@ -463,7 +542,9 @@ async def master_state(request: web.Request) -> web.Response:
 async def create_session(request: web.Request) -> web.Response:
     data = await read_json(request)
     name = text_field(data, "name", 80, "Введите название партии.")
-    return web.json_response(request.app[STORE].create_session(name, text_field(data, "world", 20_000)))
+    session = request.app[STORE].create_session(name, text_field(data, "world", 20_000))
+    sync_beacons(request)
+    return web.json_response(session)
 
 
 @routes.get("/api/m/sessions/{session}")
@@ -506,6 +587,8 @@ async def delete_session(request: web.Request) -> web.Response:
     for npc in store.npcs(session["id"]):
         request.app[TALK].stop(npc_id=npc["id"])
     store.delete_session(session["id"])
+    request.app[INTERNET].forget(session["code"])
+    sync_beacons(request)
     return web.json_response({})
 
 
@@ -659,7 +742,7 @@ async def put_settings(request: web.Request) -> web.Response:
     store.set_setting("ollama_model", model)
     if key or data.get("forget_claude_key") is True:
         store.set_setting("claude_key", key)
-    request.app[AI_WANTED].set()  # новую модель, возможно, надо скачать
+    request.app[AI].start(again=True)  # новую модель, возможно, надо скачать
     return web.json_response({})
 
 
@@ -684,8 +767,9 @@ def make_app(store: Store, provider=None) -> web.Application:
     app[STORE] = store
     app[TALK] = Talk(store, provider)
     app[PORT] = {}
-    app[AI_WANTED] = asyncio.Event()
-    app[TUNNEL] = Tunnel(DATA_DIR)
+    app[AI] = AIKeeper(DATA_DIR, app[TALK].current_provider)
+    app[INTERNET] = Internet(DATA_DIR)
+    app[SEEN] = {"player": float("-inf")}
     app[MISSES] = {}
     app[RETURNS] = {}
     app.add_routes(routes)
@@ -694,79 +778,19 @@ def make_app(store: Store, provider=None) -> web.Application:
 
     async def shutdown(app: web.Application) -> None:
         app[TALK].stop()
-        app[TUNNEL].stop()
+        app[INTERNET].stop()
+        await app[AI].close()
         store.close()
 
     app.on_cleanup.append(shutdown)
     return app
 
 
-def report(kind: str, title: str, detail: str = "", url: str = "", fraction: float = 0) -> None:
-    """Сообщает о ходе запуска: окну launcher.pyw в JSON, в консоль обычным текстом."""
-    if os.environ.get("NPC_LAUNCHER"):
-        event = {"kind": kind, "title": title, "detail": detail, "url": url, "fraction": fraction}
-        print(json.dumps(event), flush=True)
-    elif kind == "progress":
-        print(f"\r  {title}   ", end="", flush=True)
-    else:
-        print(f"  {title} {detail}".rstrip(), flush=True)
-
-
-async def ready_ai(talk: Talk, setup: AISetup) -> None:
-    """Доводит ИИ до готовности. Запускается при старте, по кнопке «Повторить» и после смены настроек."""
-    provider = talk.current_provider()
-    try:
-        if isinstance(provider, llm.Ollama):
-            report("loading", "Готовим ИИ…", "")
-            await setup.prepare(provider)
-            report("loading", "Загружаем ИИ в видеокарту…", "Это до двух минут. Персонажей можно готовить уже сейчас.")
-            await provider.warm_up()
-        internet = " Доступ через интернет включён." if talk.store.setting("internet") else ""
-        report("ready", "Готово к игре", "Не закрывайте это окно, пока играете." + internet)
-    except SetupError as error:
-        report("problem", "ИИ не готов", str(error))
-    except llm.LLMError as error:
-        report("problem", "ИИ не готов", error.for_master)
-    except Exception:
-        log.exception("Сбой при подготовке ИИ")
-        report("problem", "ИИ не готов", "Внутренняя ошибка, подробности в log.txt.")
-
-
-async def keep_ai_ready(talk: Talk, setup: AISetup, wanted: asyncio.Event) -> None:
-    """Каждый новый запрос прерывает прежнюю подготовку: могла смениться модель."""
-    current: asyncio.Task | None = None
-    try:
-        while True:
-            await wanted.wait()
-            wanted.clear()
-            if current:
-                current.cancel()
-                await asyncio.gather(current, return_exceptions=True)
-            current = asyncio.create_task(ready_ai(talk, setup))
-    finally:
-        if current:
-            current.cancel()
-
-
-async def stop_signal(retry: asyncio.Event) -> None:
-    """Окно запуска присылает строку на каждое «Повторить», а перед выходом закрывает наш ввод."""
-    stop = asyncio.Event()
-    if os.environ.get("NPC_LAUNCHER"):
-        loop = asyncio.get_running_loop()
-
-        def listen() -> None:
-            for _ in sys.stdin.buffer:
-                loop.call_soon_threadsafe(retry.set)
-            loop.call_soon_threadsafe(stop.set)
-
-        threading.Thread(target=listen, daemon=True).start()
-    await stop.wait()  # в консоли ждём Ctrl+C
-
-async def serve() -> None:
+async def serve(ready: Callable[[web.Application, str], None], stop: asyncio.Event) -> None:
+    """Работает, пока не попросят остановиться. ready получает приложение и адрес страницы для своего окна."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     store = Store(DATA_DIR / "data.db")
     app = make_app(store)
-    setup = AISetup(DATA_DIR, report)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:
@@ -777,35 +801,24 @@ async def serve() -> None:
             except OSError:
                 continue
         else:
-            report("problem", f"Порты {PORTS[0]}-{PORTS[-1]} заняты.", "Закройте лишние программы и повторите.")
-            return
+            raise RuntimeError(f"Порты {PORTS[0]}-{PORTS[-1]} заняты. Закройте лишние программы и повторите.")
         app[PORT]["port"] = port
-        url = f"http://localhost:{port}/master#key={store.master_key()}"
-        report("started", "Мастерская открыта:", "" if os.environ.get("NPC_LAUNCHER") else url, url)
         if store.setting("internet"):
-            app[TUNNEL].start(port)
-        app[AI_WANTED].set()
-        keeper = asyncio.create_task(keep_ai_ready(app[TALK], setup, app[AI_WANTED]))
-        await stop_signal(app[AI_WANTED])
-        keeper.cancel()
-        await asyncio.gather(keeper, return_exceptions=True)
-        provider = app[TALK].current_provider()
-        if isinstance(provider, llm.Ollama):
-            await provider.unload()
+            app[INTERNET].start(port, party_codes(store))
+        ready(app, f"http://localhost:{port}/#key={store.master_key()}")
+        await stop.wait()
     finally:
-        setup.close()
         await runner.cleanup()
 
 
-def main() -> None:
-    if os.environ.get("NPC_LAUNCHER"):
-        sys.stderr.reconfigure(encoding="utf-8")  # журнал ошибок log.txt
-    logging.basicConfig(level=logging.WARNING, format="  %(asctime)s %(message)s", datefmt="%H:%M")
-    try:
-        asyncio.run(serve())
-    except KeyboardInterrupt:
-        print("  Сервер остановлен.")
+async def console() -> None:
+    """Запуск без окна, для разработки: python server.py"""
+    await serve(lambda _, url: print(f"\n  {url}\n\n  Остановить: Ctrl+C\n", flush=True), asyncio.Event())
 
 
 if __name__ == "__main__":
-    main()
+    logging.basicConfig(level=logging.WARNING, format="  %(asctime)s %(message)s", datefmt="%H:%M")
+    try:
+        asyncio.run(console())
+    except KeyboardInterrupt:
+        print("  Сервер остановлен.")

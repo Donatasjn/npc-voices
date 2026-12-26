@@ -2,6 +2,7 @@
 
 Связь держит ssh, встроенный в Windows: он сам соединяется с сервисом srv.us, роутер настраивать не нужно.
 Адрес вычисляется из ключа, который лежит в папке данных, поэтому каждый раз получается тем же самым.
+Кроме главной ссылки есть маяки, по одному на партию: по ним игру находят по коду, см. finder.py.
 """
 
 import asyncio
@@ -13,14 +14,16 @@ import subprocess
 from pathlib import Path
 
 import downloads
+import finder
 from downloads import SetupError
 
 log = logging.getLogger("npc")
 
-SERVICE = "srv.us"
+SERVICE = finder.SERVICE
 # Имя пользователя указано явно, иначе ssh отправил бы сервису имя учётной записи Windows.
 LOGIN = f"npc@{SERVICE}"
 KEY = "internet_key"
+MAX_BEACONS = 8  # маяки держим только для самых новых партий
 CONNECT_SECONDS = 25
 FIRST_ATTEMPTS = 3
 RECONNECT_PAUSE = 3
@@ -39,8 +42,11 @@ def find_tool(name: str) -> str:
 
 
 class Tunnel:
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, key: str = KEY, code: str = ""):
+        """code - код партии, если это её маяк: тогда ключ не случайный, а вычисляется из кода."""
         self.folder = folder
+        self.key = key
+        self.code = code
         self.status = "off"  # off, starting, on, problem
         self.url = ""
         self.detail = ""
@@ -81,7 +87,7 @@ class Tunnel:
                         pass
                 except (SetupError, TimeoutError) as error:
                     failures += 1
-                    if self.status == "starting" and failures >= FIRST_ATTEMPTS:
+                    if self.status == "starting" and failures >= FIRST_ATTEMPTS and not self.code:
                         raise SetupError(
                             "Не удаётся соединиться с сервисом srv.us. Проверьте интернет. "
                             "Если включён VPN, выключите его и повторите."
@@ -101,17 +107,36 @@ class Tunnel:
         self.status, self.url, self.detail = "problem", "", detail
 
     async def _make_key(self) -> None:
-        if (self.folder / KEY).exists():
+        if (self.folder / self.key).exists():
+            return
+        if self.code:
+            seed = await asyncio.to_thread(finder.beacon_seed, self.code)
+            await self._save_private(finder.ssh_key_file(seed))
             return
         process = await self._spawn(
-            find_tool("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-C", "npc-voices", "-f", KEY
+            find_tool("ssh-keygen"), "-q", "-t", "ed25519", "-N", "", "-C", "npc-voices", "-f", self.key
         )
         if await process.wait() != 0:
             raise SetupError("Не удалось создать ключ для ссылки. Проверьте, что на диске есть место.")
 
+    async def _save_private(self, text: str) -> None:
+        """ssh отказывается от ключа, который может прочитать кто-то кроме владельца."""
+        draft = self.folder / f"{self.key}.new"
+        draft.write_text(text, "ascii", newline="\n")
+        if os.name == "nt":
+            process = await self._spawn("whoami", "/user", "/fo", "csv", "/nh")
+            sid = re.search(rb"S-1-[\d-]+", await process.stdout.read())
+            await process.wait()
+            process = await self._spawn("icacls", draft.name, "/inheritance:r", "/grant:r", f"*{sid[0].decode()}:F")
+            if await process.wait() != 0:
+                raise SetupError("Не удалось сохранить ключ партии.")
+        else:
+            draft.chmod(0o600)
+        draft.replace(self.folder / self.key)
+
     async def _connect(self, port: int) -> str:
         self._process = await self._spawn(
-            find_tool("ssh"), "-T", "-F", "none", "-i", KEY,
+            find_tool("ssh"), "-T", "-F", "none", "-i", self.key,
             "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=internet_hosts",
             "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=15",
@@ -129,7 +154,50 @@ class Tunnel:
 
     async def _spawn(self, *command: str) -> asyncio.subprocess.Process:
         # Пути к ключам относительные: в имени папки пользователя могут быть пробелы и кириллица.
-        return await asyncio.create_subprocess_exec(
+        process = await asyncio.create_subprocess_exec(
             *command, cwd=self.folder, creationflags=downloads.NO_WINDOW,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
+        downloads.tie_to_us(process.pid)
+        return process
+
+
+class Internet:
+    """Доступ через интернет целиком: главная ссылка и маяки партий."""
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.link = Tunnel(folder)
+        self.beacons: dict[str, Tunnel] = {}
+
+    def view(self) -> dict:
+        return self.link.view()
+
+    def start(self, port: int, codes: list[str]) -> None:
+        self.link.start(port)
+        self.sync(port, codes)
+
+    def sync(self, port: int, codes: list[str]) -> None:
+        """Приводит маяки в соответствие со списком партий, новые в начале."""
+        if self.link.status == "off":
+            return
+        wanted = codes[:MAX_BEACONS]
+        for code in [code for code in self.beacons if code not in wanted]:
+            self.beacons.pop(code).stop()
+        for code in wanted:
+            if code not in self.beacons:
+                self.beacons[code] = Tunnel(self.folder, f"beacon_{code}", code)
+            if self.beacons[code].status in ("off", "problem"):
+                self.beacons[code].start(port)
+
+    def forget(self, code: str) -> None:
+        """Партию удалили: её ключ больше не нужен."""
+        if beacon := self.beacons.pop(code, None):
+            beacon.stop()
+        (self.folder / f"beacon_{code}").unlink(missing_ok=True)
+
+    def stop(self) -> None:
+        for beacon in self.beacons.values():
+            beacon.stop()
+        self.beacons.clear()
+        self.link.stop()

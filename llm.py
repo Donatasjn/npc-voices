@@ -110,7 +110,7 @@ class Ollama:
             ):
                 if response.status == 404:
                     raise LLMError(
-                        NOT_READY, f"Модель {self.model} ещё не скачана. Ход загрузки виден в окне запуска."
+                        NOT_READY, f"Модель {self.model} ещё не скачана. Ход загрузки виден вверху мастерской."
                     )
                 if response.status != 200:
                     detail = (await response.text())[:300]
@@ -118,7 +118,7 @@ class Ollama:
                 yield response
         except (aiohttp.ClientError, TimeoutError, ValueError) as error:
             raise LLMError(
-                NOT_READY, f"ИИ ещё не запущен (Ollama, {self.url}). Что происходит, видно в окне запуска."
+                NOT_READY, f"ИИ ещё не запущен (Ollama, {self.url}). Что происходит, видно вверху мастерской."
             ) from error
 
     async def warm_up(self) -> None:

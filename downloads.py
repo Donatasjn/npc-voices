@@ -1,10 +1,12 @@
 """Общее для программ, которые приложение скачивает и запускает само."""
 
 import asyncio
+import ctypes
 import hashlib
 import logging
 import shutil
 import subprocess
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -77,6 +79,28 @@ def check_sum(file: Path, expected: str) -> None:
     if actual != expected:
         file.unlink()
         raise SetupError("Файл скачался с ошибкой. Повторите загрузку.")
+
+
+_job = None
+
+
+def tie_to_us(pid: int) -> None:
+    """Просит Windows закрыть программу вместе с нашей, даже если нашу завершат силой."""
+    global _job
+    if sys.platform != "win32":
+        return
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = kernel.OpenProcess.restype = ctypes.c_void_p
+    if _job is None:
+        _job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
+        # JOBOBJECT_EXTENDED_LIMIT_INFORMATION: заполняем только флаги KILL_ON_JOB_CLOSE.
+        limits = (ctypes.c_byte * (144 if sys.maxsize > 2**32 else 112))()
+        ctypes.c_uint32.from_buffer(limits, 16).value = 0x2000
+        kernel.SetInformationJobObject(_job, 9, limits, len(limits))
+    process = kernel.OpenProcess(0x0101, False, pid)  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+    if process:
+        kernel.AssignProcessToJobObject(_job, ctypes.c_void_p(process))
+        kernel.CloseHandle(ctypes.c_void_p(process))
 
 
 def kill_tree(pid: int) -> None:

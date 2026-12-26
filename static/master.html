@@ -4,13 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
   <meta name="color-scheme" content="dark light">
+  <link rel="preload" href="/static/fonts/alegreya.woff2" as="font" type="font/woff2" crossorigin>
   <title>Мастерская NPC</title>
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/app.css">
   <script type="module" src="/static/master.js"></script>
 </head>
 <body>
-  <div class="offline-bar" role="status">Нет связи с сервером. Проверьте, что его окно открыто.</div>
+  <div class="offline-bar">Программа «Голоса NPC» не отвечает. Проверьте, что она запущена.</div>
+  <div id="ai"></div>
   <div id="app"></div>
 </body>
 </html>

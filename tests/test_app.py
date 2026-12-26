@@ -1,9 +1,11 @@
 """Запуск из папки npc-app: python -m unittest discover tests"""
 
 import asyncio
+import base64
 import hashlib
 import io
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -18,10 +20,12 @@ from aiohttp.test_utils import AioHTTPTestCase, TestServer
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
+os.environ["NPC_DATA_DIR"] = tempfile.mkdtemp()  # настоящие данные не трогаем
 
 import agent  # noqa: E402
 import ai_setup  # noqa: E402
 import downloads  # noqa: E402
+import finder  # noqa: E402
 import importer  # noqa: E402
 import llm  # noqa: E402
 import server  # noqa: E402
@@ -242,6 +246,32 @@ class AppTest(AioHTTPTestCase):
             self.assertEqual([await guess("AAAAAA") for _ in range(4)], [404, 404, 404, 429])
             self.assertEqual(await guess(session["code"]), 429)
         self.assertEqual(await guess(session["code"]), 200)
+    async def test_master_password(self):
+        login = "/api/master/login"
+        await self.call("POST", login, {"password": "дракон42"}, token="", status=409)
+        await self.call("PUT", "/api/m/password", {"password": "мало"}, status=400)
+        old = self.store.master_key()
+        new = (await self.call("PUT", "/api/m/password", {"password": "дракон42"}))["key"]
+        await self.call("GET", "/api/m/state", token=old, status=401)  # другие устройства вышли
+        self.assertNotIn("дракон42", self.store.setting("password"))
+        self.assertEqual((await self.call("POST", login, {"password": "дракон42"}, token=""))["key"], new)
+        for _ in range(server.PASSWORD_MISSES):
+            await self.call("POST", login, {"password": "мимо"}, token="", status=403)
+        await self.call("POST", login, {"password": "дракон42"}, token="", status=429)
+
+    async def test_find_by_code(self):
+        session, _ = await self.party()
+        await self.call("POST", "/api/m/find", {"code": session["code"]}, token="", status=401)
+        await self.call("POST", "/api/m/find", {"code": "O0O0O0"}, status=400)
+        self.assertEqual(await self.call("POST", "/api/m/find", {"code": session["code"].lower()}), {"url": ""})
+        found = unittest.mock.AsyncMock(side_effect=[None, "https://abc.srv.us"])
+        with unittest.mock.patch.object(finder, "find", found):
+            await self.call("POST", "/api/m/find", {"code": "ABC234"}, status=404)
+            self.assertEqual((await self.call("POST", "/api/m/find", {"code": "ABC234"}))["url"], "https://abc.srv.us")
+        self.client.app[server.INTERNET].link.url = "https://main.srv.us"
+        self.assertEqual(await self.call("GET", f"/api/where/{session['code']}", token=""), {"url": "https://main.srv.us"})
+        await self.call("GET", "/api/where/ABC234", token="", status=404)
+
     async def test_party_has_player_limit(self):
         session, _ = await self.party()
         with unittest.mock.patch.object(server, "MAX_PLAYERS", 1):
@@ -469,6 +499,68 @@ class ProviderTest(unittest.IsolatedAsyncioTestCase):
             await self.collect(llm.Ollama("http://127.0.0.1:9", "m"))
 
 
+class FinderTest(unittest.TestCase):
+    def test_key_and_address(self):
+        """Те же числа проверяет приложение для Android, см. android/check.py."""
+        seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")  # RFC 8032
+        self.assertEqual(finder.public_key(seed).hex(), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        self.assertEqual(finder.beacon_host(finder.public_key(finder.beacon_seed("ABC234"))), "i54fommqr2esxxxmojvqfebe3y.srv.us")
+
+    def test_key_file_is_readable_by_ssh(self):
+        text = finder.ssh_key_file(finder.beacon_seed("ABC234"))
+        body = base64.b64decode("".join(text.splitlines()[1:-1]))
+        self.assertTrue(body.startswith(b"openssh-key-v1\0"))
+        self.assertLessEqual(max(map(len, text.splitlines())), 70)
+
+    def test_only_service_links_are_followed(self):
+        for url, good in (("https://abc.srv.us", True), ("https://abc.srv.us.evil.com", False), ("http://abc.srv.us", False),
+                          ("https://evil.com/?x=https://a.srv.us", False), ("https://abc.srv.us/x", False)):
+            self.assertEqual(bool(finder.PUBLIC_URL.fullmatch(url)), good, url)
+
+
+class KeeperTest(unittest.IsolatedAsyncioTestCase):
+    """Проверка, скачан ли ИИ, и его подготовка по просьбе мастера."""
+
+    async def asyncSetUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+        patch = unittest.mock.patch.dict("os.environ", {"OLLAMA_MODELS": str(self.folder / "models"), "LOCALAPPDATA": "", "PATH": ""})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.provider = llm.Ollama("http://127.0.0.1:9", "qwen3.5:9b")
+
+    async def test_looks_on_disk_without_starting_anything(self):
+        keeper = ai_setup.AIKeeper(self.folder, lambda: self.provider)
+        self.assertEqual(keeper.state["status"], "missing")
+        self.assertIn("8,3 ГБ", keeper.state["detail"])
+        program = self.folder / "ollama" / "ollama.exe"
+        program.parent.mkdir()
+        program.touch()
+        keeper.check()
+        self.assertIn("6,6 ГБ", keeper.state["detail"])
+        manifest = self.folder / "models" / "manifests" / "registry.ollama.ai" / "library" / "qwen3.5" / "9b"
+        manifest.parent.mkdir(parents=True)
+        manifest.touch()
+        keeper.check()
+        self.assertEqual(keeper.state["status"], "installed")
+        self.assertEqual(ai_setup.AIKeeper(self.folder, llm.Claude).state["status"], "cloud")
+
+    async def test_start_runs_once_and_restarts_after_problem(self):
+        keeper = ai_setup.AIKeeper(self.folder, lambda: self.provider)
+        prepare = unittest.mock.AsyncMock(side_effect=[ai_setup.SetupError("мешает VPN"), None])
+        self.provider.warm_up = unittest.mock.AsyncMock()
+        with unittest.mock.patch.object(keeper.setup, "prepare", prepare):
+            keeper.start()
+            keeper.start()
+            await keeper._task
+            self.assertEqual((keeper.state["status"], keeper.state["detail"]), ("problem", "мешает VPN"))
+            keeper.start()
+            await keeper._task
+            self.assertEqual(keeper.state["status"], "ready")
+            keeper.start()
+        self.assertEqual(prepare.await_count, 2)
+
+
 class TunnelTest(unittest.IsolatedAsyncioTestCase):
     """Вместо ssh - маленькая программа на Python, которая печатает то же самое."""
 
@@ -522,6 +614,23 @@ class TunnelTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((made.status, made.url), ("on", "https://abc123.srv.us"))
         await self.wait_for(lambda: made.detail == "")
         self.assertEqual(len(self.commands), 3)
+
+    async def test_beacons_follow_newest_parties(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        internet = tunnel.Internet(folder)
+        started = []
+        with unittest.mock.patch.object(tunnel.Tunnel, "start", lambda made, port: (started.append(made.code), setattr(made, "status", "on"))):
+            internet.sync(8000, ["AAAAA2"])
+            self.assertEqual(started, [])  # доступ выключен, маяки не зажигаем
+            internet.start(8000, ["AAAAA2", "AAAAA3"])
+            internet.sync(8000, ["AAAAA4", "AAAAA2", "AAAAA3"])
+            self.assertEqual(started, ["", "AAAAA2", "AAAAA3", "AAAAA4"])
+            internet.sync(8000, [f"BBBBB{i}" for i in range(2, 10)] + ["AAAAA2"])
+            self.assertEqual(len(internet.beacons), tunnel.MAX_BEACONS)
+            self.assertNotIn("AAAAA2", internet.beacons)
+        internet.stop()
+        self.assertEqual((internet.beacons, internet.view()["status"]), ({}, "off"))
 
     async def test_no_connection_is_explained(self):
         made = await self.make("sys.exit('timeout')")

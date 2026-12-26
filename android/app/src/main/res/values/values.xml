@@ -5,7 +5,10 @@
     <color name="background">#101614</color>
     <color name="surface">#222C28</color>
     <color name="text">#E6ECE8</color>
-    <color name="muted">#A3B1AA</color>
+    <color name="muted">#A8B6AF</color>
+    <color name="line">#33413A</color>
+    <color name="control_line">#6D7D75</color>
+    <color name="bad">#F5B0A8</color>
     <color name="accent">#E3A94F</color>
     <color name="on_accent">#1D1505</color>
     <color name="icon_background">#1C3A30</color>

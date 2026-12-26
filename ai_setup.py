@@ -7,6 +7,7 @@
 import asyncio
 import ctypes
 import json
+import logging
 import os
 import platform
 import shutil
@@ -25,9 +26,12 @@ import downloads
 import llm
 from downloads import GB, SetupError, gigabytes, need_space
 
+log = logging.getLogger("npc")
+
 OLLAMA_VERSION = "0.40.25"
 OLLAMA_ZIP = f"https://github.com/ollama/ollama/releases/download/v{OLLAMA_VERSION}/ollama-windows-amd64.zip"
 OLLAMA_SHA256 = "200af8fb0c11526e1f35fff6302edd18908e571da77d30a228eeed49a73b0ec1"
+PROGRAM_SIZE = 1_700_000_000
 KNOWN_SIZES = {"qwen3.5:9b": 6_600_000_000}  # чтобы сразу показать полный размер, пока Ollama его не сообщила
 
 PROGRAM_SPACE = 6 * GB  # архив и распакованная программа вместе
@@ -38,14 +42,16 @@ Report = Callable[..., None]
 
 def spawn_outside_exe(command: list[str], env: dict) -> subprocess.Popen:
     """Запускает чужую программу так, чтобы она не искала свои библиотеки внутри нашего exe."""
-    inside = getattr(sys, "_MEIPASS", None)
+    inside = getattr(sys, "_MEIPASS", None)  # папка, куда распаковался exe
     if inside:
         ctypes.windll.kernel32.SetDllDirectoryW(None)
     try:
-        return subprocess.Popen(
+        process = subprocess.Popen(
             command, env=env, creationflags=downloads.NO_WINDOW,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+        downloads.tie_to_us(process.pid)
+        return process
     finally:
         if inside:
             ctypes.windll.kernel32.SetDllDirectoryW(inside)
@@ -65,6 +71,13 @@ class AISetup:
             await self._start_program(provider.url)
         if not await self._has_model(provider):
             await self._pull(provider)
+
+    def installed(self, provider: llm.Ollama) -> bool:
+        """Скачаны ли программа и модель. Отвечает сразу: смотрит на диск и ничего не запускает."""
+        name, _, tag = provider.model.partition(":")
+        models = Path(os.environ.get("OLLAMA_MODELS") or Path.home() / ".ollama" / "models")
+        place = f"{name if '/' in name else 'library/' + name}/{tag or 'latest'}"
+        return bool(self.find_program()) and any(models.glob(f"manifests*/*/{place}"))
 
     def close(self) -> None:
         """Останавливает Ollama, только если её запускали мы."""
@@ -198,6 +211,68 @@ class AISetup:
         amount = f": {gigabytes(done)} из {gigabytes(total)} ГБ" if total else "…"
         self.report(
             "progress", f"Скачиваем ИИ{amount}",
-            f"Шаг {step} из 2, {what}. Это нужно один раз. Персонажей можно готовить уже сейчас.",
+            f"Шаг {step} из 2, {what}. Это нужно один раз, персонажей можно готовить уже сейчас.",
             fraction=min(done / total, 1) if total else 0,
         )
+
+
+class AIKeeper:
+    """Знает, готов ли ИИ, и готовит его по просьбе мастера. Игрокам ИИ на их устройствах не нужен."""
+
+    def __init__(self, folder: Path, current_provider: Callable[[], object]):
+        self.setup = AISetup(folder, self._report)
+        self.current_provider = current_provider
+        # installed, missing, cloud - итог проверки; loading, progress, ready, problem - подготовка.
+        self.state = {"status": "missing", "title": "", "detail": "", "fraction": 0}
+        self._task: asyncio.Task | None = None
+        self.check()
+
+    def _report(self, status: str, title: str, detail: str = "", fraction: float = 0) -> None:
+        self.state = {"status": status, "title": title, "detail": detail, "fraction": fraction}
+
+    def check(self) -> None:
+        provider = self.current_provider()
+        if not isinstance(provider, llm.Ollama):
+            self._report("cloud", "ИИ работает через интернет")
+        elif self.setup.installed(provider):
+            self._report("installed", "ИИ установлен")
+        else:
+            size = gigabytes(KNOWN_SIZES.get(provider.model, 0) + (0 if self.setup.find_program() else PROGRAM_SIZE))
+            self._report("missing", "ИИ ещё не скачан", f"Скачается сам, когда вы откроете мастерскую: {size} ГБ, один раз.")
+
+    def start(self, again: bool = False) -> None:
+        """again - начать заново: сменились настройки или мастер нажал «Повторить»."""
+        if self._task and not again and self.state["status"] != "problem":
+            return
+        if self._task:
+            self._task.cancel()
+        self._task = asyncio.create_task(self._prepare(self._task))
+
+    async def _prepare(self, previous: asyncio.Task | None) -> None:
+        if previous:
+            await asyncio.gather(previous, return_exceptions=True)
+        provider = self.current_provider()
+        try:
+            if isinstance(provider, llm.Ollama):
+                self._report("loading", "Готовим ИИ…")
+                await self.setup.prepare(provider)
+                self._report("loading", "Будим ИИ…", "Модель загружается в видеокарту, это до двух минут.")
+                await provider.warm_up()
+            self._report("ready", "ИИ готов")
+        except SetupError as error:
+            self._report("problem", "ИИ не готов", str(error))
+        except llm.LLMError as error:
+            self._report("problem", "ИИ не готов", error.for_master)
+        except Exception:
+            log.exception("Сбой при подготовке ИИ")
+            self._report("problem", "ИИ не готов", "Внутренняя ошибка, подробности в log.txt.")
+
+    async def close(self) -> None:
+        used = self._task is not None
+        if self._task:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+        provider = self.current_provider()
+        if used and isinstance(provider, llm.Ollama):
+            await provider.unload()
+        self.setup.close()

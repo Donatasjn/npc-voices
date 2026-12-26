@@ -7,13 +7,20 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.text.Editable;
+import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -24,23 +31,33 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
+import com.google.zxing.integration.android.IntentIntegrator;
+import com.google.zxing.integration.android.IntentResult;
+import java.util.Locale;
+import java.util.concurrent.Callable;
 
-/** Находит компьютер мастера в сети Wi-Fi и показывает его страницу. */
+/** Первый экран с кодом партии и QR-сканером, а за ним страница игры. */
 public class MainActivity extends Activity {
-    private static final String LAST_SERVER = "server";
+    private static final String BASE = "base";
+    private static final String CODE = "code";
+    private static final String NAME = "name";
     private static final int PICK_FILES = 1;
 
     private SharedPreferences settings;
     private WebView web;
-    private LinearLayout search;
-    private TextView title;
-    private TextView detail;
+    private ScrollView start;
+    private EditText code;
+    private Button connect;
+    private Button scan;
+    private Button again;
+    private Button byLink;
     private ProgressBar progress;
-    private LinearLayout manual;
-    private EditText address;
+    private TextView message;
     private ValueCallback<Uri[]> pickedFiles;
     private String gameHost = "";
     private int attempt;
@@ -50,76 +67,161 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         settings = getPreferences(MODE_PRIVATE);
-        buildSearch();
+        buildStart();
         buildWeb();
-        setContentView(search);
-        findGame();
+        showStart("");
     }
 
-    // --- поиск игры ---
+    // --- первый экран ---
 
-    private void findGame() {
+    private void showStart(String problem) {
+        attempt++;
+        setContentView(start);
+        setBusy(false);
+        message.setText(problem);
+        message.setTextColor(getColor(R.color.bad));
+        String party = settings.getString(NAME, "");
+        again.setVisibility(settings.contains(CODE) ? View.VISIBLE : View.GONE);
+        again.setText(party.isEmpty() ? "Вернуться в игру" : "Вернуться: " + party);
+        start.getChildAt(0).setAlpha(0);
+        start.getChildAt(0).setTranslationY(dp(12));
+        start.getChildAt(0).animate().alpha(1).translationY(0).setDuration(300)
+                .setInterpolator(new DecelerateInterpolator(2)).start();
+    }
+
+    private void setBusy(boolean busy) {
+        progress.setVisibility(busy ? View.VISIBLE : View.GONE);
+        for (View view : new View[] {connect, scan, again, byLink, code}) {
+            view.setEnabled(!busy);
+        }
+    }
+
+    /** Ищет партию в фоне и открывает её. */
+    private void search(String text, String notFound, Callable<Finder.Party> work) {
         int mine = ++attempt;
-        setContentView(search);
-        title.setText("Ищем игру…");
-        detail.setText("Телефон должен быть в той же сети Wi-Fi, что и компьютер мастера.");
-        progress.setVisibility(View.VISIBLE);
-        manual.setVisibility(View.GONE);
-        String last = settings.getString(LAST_SERVER, null);
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(code.getWindowToken(), 0);
+        setBusy(true);
+        message.setText(text);
+        message.setTextColor(getColor(R.color.muted));
         new Thread(() -> {
-            String found = null;
+            Finder.Party found = null;
             try {
-                found = Finder.find(last);
+                found = work.call();
             } catch (InterruptedException stopped) {
                 Thread.currentThread().interrupt();
+            } catch (Exception error) {
+                found = null; // не нашли, об этом и скажем
             }
-            String result = found;
+            Finder.Party party = found;
             runOnUiThread(() -> {
                 if (mine != attempt || isDestroyed()) {
                     return;
                 }
-                if (result != null) {
-                    openGame(result, result + "/");
+                if (party == null) {
+                    showStart(notFound);
                 } else {
-                    showNotFound("Игра не найдена",
-                            "Проверьте, что мастер запустил приложение, телефон подключён к тому же Wi-Fi и на нём выключен VPN.");
+                    openParty(party);
                 }
             });
         }).start();
     }
 
-    private void showNotFound(String heading, String text) {
-        attempt++;
-        setContentView(search);
-        title.setText(heading);
-        detail.setText(text);
-        progress.setVisibility(View.GONE);
-        manual.setVisibility(View.VISIBLE);
-    }
-
-    private void openTyped() {
-        String typed = address.getText().toString().trim();
-        if (typed.isEmpty()) {
-            address.setError("Введите адрес или вставьте ссылку от мастера");
+    private void searchCode() {
+        String typed = code.getText().toString();
+        if (!typed.matches(Finder.CODE)) {
+            message.setText("В коде шесть букв и цифр. Его показывает программа у мастера.");
+            message.setTextColor(getColor(R.color.bad));
             return;
         }
-        if (!typed.matches("(?i)https?://.*")) {
-            typed = "http://" + typed;
-        }
-        Uri uri = Uri.parse(typed);
-        if (uri.getHost() == null || uri.getHost().isEmpty()) {
-            address.setError("Адрес выглядит так: 192.168.1.5:8000");
-            return;
-        }
-        openGame(uri.getScheme() + "://" + uri.getEncodedAuthority(), typed);
+        search("Ищем партию рядом и в интернете…",
+                "Партия не нашлась. Проверьте код и что программа у мастера открыта. "
+                        + "Если вы не в одной сети Wi-Fi, мастер должен включить доступ через интернет.",
+                () -> Finder.find(typed));
     }
 
-    private void openGame(String base, String url) {
+    private void returnToGame() {
+        String base = settings.getString(BASE, "");
+        String last = settings.getString(CODE, "");
+        search("Возвращаемся в игру…", "Игра не отвечает. Попросите мастера открыть программу.", () -> {
+            Finder.Party same = Finder.ask(base, last);
+            return same != null ? same : Finder.find(last); // адрес мог смениться, а код партии прежний
+        });
+    }
+
+    /** Ссылка из QR-кода или вставленная вручную. */
+    private void openLink(String text) {
+        Uri link = Uri.parse(text.trim().matches("(?i)https?://.*") ? text.trim() : "http://" + text.trim());
+        String host = link.getHost();
+        if (host == null || host.isEmpty()) {
+            showStart("Это не приглашение в игру.");
+            return;
+        }
+        String base = link.getScheme() + "://" + link.getEncodedAuthority();
+        String raw = link.isHierarchical() ? link.getQueryParameter("code") : null;
+        String party = raw == null ? "" : raw.toUpperCase(Locale.ROOT);
+        if (party.matches(Finder.CODE)) {
+            search("Открываем приглашение…",
+                    "Игра не отвечает. Проверьте, что программа у мастера открыта. "
+                            + "Если приглашение для Wi-Fi, подключитесь к той же сети и выключите VPN.",
+                    () -> {
+                        Finder.Party direct = Finder.ask(base, party);
+                        return direct != null ? direct : Finder.find(party);
+                    });
+            return;
+        }
+        int mine = ++attempt;
+        setBusy(true);
+        new Thread(() -> { // ссылка без кода: в мастерскую или для возврата игрока
+            boolean game = Finder.isGame(base);
+            runOnUiThread(() -> {
+                if (mine != attempt || isDestroyed()) {
+                    return;
+                }
+                if (game) {
+                    openPage(base, link.toString());
+                } else {
+                    showStart("Это не приглашение в игру, или программа у мастера закрыта.");
+                }
+            });
+        }).start();
+    }
+
+    private void scanCode() {
+        new IntentIntegrator(this)
+                .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+                .setPrompt("Наведите камеру на QR-код мастера")
+                .setBeepEnabled(false)
+                .setOrientationLocked(false)
+                .initiateScan();
+    }
+
+    private void askLink() {
+        EditText field = new EditText(this);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        field.setHint("https://…");
+        LinearLayout frame = new LinearLayout(this);
+        frame.setPadding(dp(24), dp(8), dp(24), 0);
+        frame.addView(field, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        new AlertDialog.Builder(this)
+                .setTitle("Ссылка от мастера")
+                .setView(frame)
+                .setPositiveButton("Открыть", (dialog, which) -> openLink(field.getText().toString()))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void openParty(Finder.Party party) {
+        settings.edit().putString(BASE, party.base).putString(CODE, party.code).putString(NAME, party.name).apply();
+        openPage(party.base, party.base + "/?code=" + party.code);
+    }
+
+    private void openPage(String base, String url) {
         attempt++;
         gameHost = Uri.parse(base).getHost();
-        settings.edit().putString(LAST_SERVER, base).apply();
-        setContentView(web);
         newGame = true;
+        web.setAlpha(0);
+        setContentView(web);
+        web.animate().alpha(1).setDuration(200).start();
         web.loadUrl(url);
     }
 
@@ -148,7 +250,7 @@ public class MainActivity extends Activity {
 
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-                recreate(); // системе не хватило памяти: открываем игру заново, а не закрываемся
+                recreate(); // системе не хватило памяти: начинаем заново, а не закрываемся
                 return true;
             }
 
@@ -163,8 +265,7 @@ public class MainActivity extends Activity {
             @Override
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request.isForMainFrame()) {
-                    showNotFound("Нет связи с игрой",
-                            "Компьютер мастера не отвечает. Проверьте Wi-Fi и что приложение у мастера запущено.");
+                    showStart("Связь с игрой прервалась. Проверьте интернет и что программа у мастера открыта.");
                 }
             }
         });
@@ -193,7 +294,18 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != PICK_FILES || pickedFiles == null) {
+        if (request == PICK_FILES) {
+            givePickedFiles(result, data);
+            return;
+        }
+        IntentResult scanned = IntentIntegrator.parseActivityResult(request, result, data);
+        if (scanned != null && scanned.getContents() != null) {
+            openLink(scanned.getContents());
+        }
+    }
+
+    private void givePickedFiles(int result, Intent data) {
+        if (pickedFiles == null) {
             return;
         }
         Uri[] files = null;
@@ -219,15 +331,7 @@ public class MainActivity extends Activity {
         } else if (web.canGoBack()) {
             web.goBack();
         } else {
-            new AlertDialog.Builder(this)
-                    .setMessage("Выйти из приложения?")
-                    .setPositiveButton("Выйти", (dialog, which) -> finish())
-                    .setNeutralButton("Найти другую игру", (dialog, which) -> {
-                        settings.edit().remove(LAST_SERVER).apply();
-                        findGame();
-                    })
-                    .setNegativeButton("Остаться", null)
-                    .show();
+            showStart("");
         }
     }
 
@@ -250,54 +354,98 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
-    // --- экран поиска ---
+    // --- вид первого экрана ---
 
-    private void buildSearch() {
-        search = new LinearLayout(this);
-        search.setOrientation(LinearLayout.VERTICAL);
-        search.setGravity(Gravity.CENTER_VERTICAL);
-        search.setBackgroundColor(getColor(R.color.background));
-        search.setPadding(dp(24), dp(24), dp(24), dp(24));
+    private void buildStart() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.setGravity(Gravity.CENTER);
+        page.setPadding(dp(24), dp(24), dp(24), dp(24));
 
-        title = text(24, R.color.text);
-        title.setTypeface(android.graphics.Typeface.SERIF, android.graphics.Typeface.BOLD);
-        detail = text(16, R.color.muted);
-        progress = new ProgressBar(this);
-        progress.setIndeterminateTintList(ColorStateList.valueOf(getColor(R.color.accent)));
+        ImageView sign = new ImageView(this);
+        sign.setImageResource(R.drawable.ic_foreground);
+        sign.setScaleX(1.5f); // у иконки широкие поля
+        sign.setScaleY(1.5f);
+        TextView title = text(34, R.color.text);
+        title.setText(R.string.app_name);
+        title.setTypeface(getResources().getFont(R.font.alegreya_bold));
+        title.setGravity(Gravity.CENTER);
+        TextView hint = text(17, R.color.muted);
+        hint.setText("Введите код партии. Его скажет мастер.");
+        hint.setGravity(Gravity.CENTER);
 
-        manual = new LinearLayout(this);
-        manual.setOrientation(LinearLayout.VERTICAL);
-        address = new EditText(this);
-        address.setId(View.generateViewId());
-        address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        address.setImeOptions(EditorInfo.IME_ACTION_GO);
-        address.setHint("192.168.1.5:8000");
-        address.setTextColor(getColor(R.color.text));
-        address.setHintTextColor(getColor(R.color.muted));
-        address.setMinHeight(dp(48));
-        address.setOnEditorActionListener((view, action, event) -> {
-            openTyped();
+        code = new EditText(this);
+        code.setId(View.generateViewId());
+        code.setContentDescription("Код партии");
+        code.setHint("······");
+        code.setTypeface(getResources().getFont(R.font.alegreya_bold));
+        code.setTextSize(34);
+        code.setLetterSpacing(0.3f);
+        code.setGravity(Gravity.CENTER);
+        code.setSingleLine();
+        code.setTextColor(getColor(R.color.accent));
+        code.setHintTextColor(getColor(R.color.muted));
+        code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        code.setFilters(new InputFilter[] {
+            (added, from, to, old, oldFrom, oldTo) ->
+                    added.subSequence(from, to).toString().toUpperCase(Locale.ROOT).replaceAll("[^2-9A-HJ-NP-Z]", ""),
+            new InputFilter.LengthFilter(6),
+        });
+        code.setImeOptions(EditorInfo.IME_ACTION_GO);
+        code.setBackground(rounded(R.color.surface, R.color.line));
+        code.setPadding(dp(12), dp(10), dp(12), dp(10));
+        code.setOnEditorActionListener((view, action, event) -> {
+            searchCode();
             return true;
         });
-        TextView label = text(16, R.color.text);
-        label.setText("Адрес или ссылка от мастера");
-        label.setLabelFor(address.getId());
+        code.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence text, int from, int count, int after) {}
 
-        add(manual, button("Искать снова", true, view -> findGame()), 0);
-        add(manual, label, 24);
-        add(manual, address, 0);
-        add(manual, button("Подключиться по адресу", false, view -> openTyped()), 8);
+            @Override
+            public void onTextChanged(CharSequence text, int from, int before, int count) {}
 
-        add(search, title, 0);
-        add(search, detail, 8);
-        add(search, progress, 24);
-        add(search, manual, 24);
+            @Override
+            public void afterTextChanged(Editable text) {
+                if (text.length() == 6) {
+                    searchCode();
+                }
+            }
+        });
+
+        connect = button("Подключиться", true, view -> searchCode());
+        scan = button("Сканировать QR-код", false, view -> scanCode());
+        again = button("Вернуться в игру", false, view -> returnToGame());
+        byLink = button("Вставить ссылку", false, view -> askLink());
+        byLink.setBackground(null);
+        byLink.setTextColor(getColor(R.color.muted));
+        progress = new ProgressBar(this);
+        progress.setIndeterminateTintList(ColorStateList.valueOf(getColor(R.color.accent)));
+        message = text(17, R.color.muted);
+        message.setGravity(Gravity.CENTER);
+
+        page.addView(sign, new LinearLayout.LayoutParams(dp(132), dp(132)));
+        add(page, title, 0);
+        add(page, hint, 4);
+        add(page, code, 24);
+        add(page, connect, 12);
+        add(page, scan, 8);
+        add(page, again, 8);
+        add(page, byLink, 0);
+        add(page, progress, 8);
+        add(page, message, 8);
+
+        start = new ScrollView(this);
+        start.setFillViewport(true);
+        start.setBackgroundColor(getColor(R.color.background));
+        start.addView(page);
     }
 
     private TextView text(int size, int color) {
         TextView view = new TextView(this);
         view.setTextSize(size);
         view.setTextColor(getColor(color));
+        view.setTypeface(getResources().getFont(R.font.alegreya_sans));
         return view;
     }
 
@@ -305,12 +453,22 @@ public class MainActivity extends Activity {
         Button button = new Button(this);
         button.setText(text);
         button.setAllCaps(false);
-        button.setTextSize(16);
-        button.setMinHeight(dp(48));
+        button.setTextSize(18);
+        button.setMinHeight(dp(52));
+        button.setStateListAnimator(null);
+        button.setTypeface(getResources().getFont(R.font.alegreya_sans), Typeface.BOLD);
         button.setTextColor(getColor(primary ? R.color.on_accent : R.color.text));
-        button.setBackgroundTintList(ColorStateList.valueOf(getColor(primary ? R.color.accent : R.color.surface)));
+        button.setBackground(rounded(primary ? R.color.accent : R.color.background, primary ? R.color.accent : R.color.control_line));
         button.setOnClickListener(action);
         return button;
+    }
+
+    private GradientDrawable rounded(int fill, int border) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(getColor(fill));
+        shape.setCornerRadius(dp(12));
+        shape.setStroke(dp(1), getColor(border));
+        return shape;
     }
 
     private void add(LinearLayout parent, View child, int top) {

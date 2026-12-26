@@ -5,7 +5,13 @@ const ICONS = {
   back: "M15 5l-7 7 7 7",
   send: "M4 12l16-8-6 16-3-7-7-1z",
   close: "M6 6l12 12M18 6L6 18",
+  check: "M5 13l4 4L19 7",
+  download: "M12 4v11M7 11l5 5 5-5M5 20h14",
+  copy: "M9 9h10v11H9zM5 15V4h10",
 };
+
+// Двадцатигранник: знак программы и её индикатор ожидания.
+const DIE = "M12 2.5l8.2 4.75v9.5L12 21.5l-8.2-4.75v-9.5zM12 7l4.8 8H7.200zM12 2.500V7M3.800 7.250L12 7l8.200.250M3.800 16.750L7.200 15l-3.400-7.750M20.200 16.750L16.800 15l3.400-7.750M7.200 15l4.800 6.500 4.800-6.500";
 
 /** Создаёт элемент. Текст всегда вставляется как текст, поэтому чужая разметка не сработает. */
 export function h(tag, props = {}, ...children) {
@@ -33,6 +39,71 @@ export function icon(name) {
   return svg;
 }
 
+export function die(className = "die") {
+  const svg = icon("close");
+  svg.setAttribute("class", className);
+  svg.firstChild.setAttribute("d", DIE);
+  return svg;
+}
+
+export const emblem = () => h("div", { class: "emblem" }, die());
+
+/** Идёт поиск или ожидание, время которого неизвестно. */
+export const searching = (text) => h("div", { class: "searching" }, die("die rolling"), h("span", {}, text));
+
+const CODE_LENGTH = 6;
+const cleanCode = (text) => {
+  const link = text.match(/[?&]code=(\w+)/); // можно вставить и всю ссылку-приглашение
+  return (link ? link[1] : text).toUpperCase().replace(/[^2-9A-HJ-NP-Z]/g, "").slice(0, CODE_LENGTH);
+};
+
+/** Поле кода партии: настоящее поле ввода лежит поверх шести клеток. */
+export function codeField({ value = "", onchange, onfull } = {}) {
+  const cells = Array.from({ length: CODE_LENGTH }, () => h("span", { class: "cell" }));
+  const input = h("input", {
+    name: "code", required: true, "aria-label": "Код партии", autocomplete: "off", autocapitalize: "characters", spellcheck: "false", inputmode: "text",
+  });
+  function draw() {
+    cells.forEach((cell, i) => {
+      const letter = input.value[i] ?? "";
+      if (cell.textContent !== letter) cell.replaceChildren(letter && h("b", {}, letter));
+      cell.classList.toggle("next", i === Math.min(input.value.length, CODE_LENGTH - 1));
+    });
+  }
+  input.value = cleanCode(value);
+  draw();
+  input.addEventListener("input", () => {
+    const before = input.value;
+    input.value = cleanCode(before);
+    draw();
+    onchange?.();
+    if (input.value.length === CODE_LENGTH) onfull?.();
+  });
+  return {
+    input,
+    element: h("div", { class: "code" }, h("div", { class: "cells", "aria-hidden": "true" }, ...cells), input),
+    get value() { return input.value; },
+    get full() { return input.value.length === CODE_LENGTH; },
+    focus: () => input.focus(),
+  };
+}
+
+/** Строка о состоянии ИИ. Скачивает его только мастерская, здесь мы лишь показываем, что есть. */
+export function aiLine(api) {
+  const element = h("div", { class: "ai-line", role: "status" });
+  let drawn = "";
+  const loop = poll(async () => {
+    const ai = await api("GET", "/api/m/ai");
+    const snapshot = JSON.stringify(ai);
+    if (snapshot === drawn) return;
+    drawn = snapshot;
+    const good = ["installed", "ready", "cloud"].includes(ai.status);
+    element.className = `ai-line ${good ? "ok" : ""}`;
+    element.replaceChildren(icon(good ? "check" : "download"), h("span", {}, good ? `${ai.title}, всё готово` : `${ai.title}. ${ai.detail}`));
+  }, 3000);
+  return { element, stop: loop.stop };
+}
+
 export class ApiError extends Error {
   constructor(status, message, data = {}) {
     super(message);
@@ -50,7 +121,9 @@ export function makeApi(getToken, onUnauthorized) {
     try {
       response = await fetch(path, { method, headers, body: raw || body === undefined ? body : JSON.stringify(body) });
     } catch {
-      throw new ApiError(0, "Нет связи с компьютером мастера. Проверьте интернет или Wi-Fi.");
+      throw new ApiError(0, location.hostname === "localhost"
+        ? "Программа «Голоса NPC» закрыта. Запустите её снова."
+        : "Нет связи с компьютером мастера. Проверьте интернет или Wi-Fi.");
     }
     // Так отвечает сервис ссылок, пока связь с компьютером мастера прервана.
     if ([502, 503, 504].includes(response.status)) throw new ApiError(0, "Компьютер мастера сейчас не на связи.");
@@ -101,7 +174,7 @@ export function openDialog(title, ...content) {
       h("button", { class: "icon-button", type: "button", "aria-label": "Закрыть", onclick: () => dialog.close() }, icon("close"))),
     ...content.filter(Boolean),
   );
-  dialog.addEventListener("close", () => dialog.remove());
+  dialog.addEventListener("close", () => setTimeout(() => dialog.remove(), 200)); // окно ещё исчезает
   dialog.addEventListener("click", (event) => event.target === dialog && dialog.close());
   document.body.append(dialog);
   dialog.showModal();
@@ -121,18 +194,22 @@ export function confirmDanger(title, text, actionLabel) {
   });
 }
 
-export async function copyText(text, input) {
+export async function copyText(text, input, done = "Ссылка скопирована.") {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
     // Буфер обмена недоступен по http, кроме localhost.
+    if (!input) {
+      toast(`Скопируйте вручную: ${text}`);
+      return;
+    }
     input.select();
     if (!document.execCommand("copy")) {
       toast("Ссылка выделена, скопируйте её вручную.");
       return;
     }
   }
-  toast("Ссылка скопирована.");
+  toast(done);
 }
 
 export function avatar(npc, size = "") {
@@ -142,14 +219,15 @@ export function avatar(npc, size = "") {
   return h("span", { class: `avatar letter ${size}`, "aria-hidden": "true" }, (npc.name || "?").slice(0, 1).toUpperCase());
 }
 
-export function field(label, control, hint) {
+/** wrapper - если само поле лежит внутри другого элемента, как у кода партии. */
+export function field(label, control, hint, wrapper = control) {
   const id = `f${Math.random().toString(36).slice(2)}`;
   control.id = id;
   if (hint) control.setAttribute("aria-describedby", `${id}h`);
   return h("div", { class: "field" },
     h("label", { for: id }, label),
     hint && h("p", { class: "hint", id: `${id}h` }, hint),
-    control);
+    wrapper);
 }
 
 export function autoGrow(area) {
@@ -206,27 +284,35 @@ function richText(text) {
  * Лента разговора.
  * load(after) возвращает новые сообщения; names - подписи; retry есть только у игрока.
  */
-export function chatFeed({ load, names, emptyText, retry, onData }) {
+export function chatFeed({ load, npc, names, emptyText, retry, onData }) {
   const list = h("div", { class: "messages", role: "log", "aria-live": "polite" });
   const tail = h("div", { class: "tail" });
   const scroller = h("div", { class: "scroller" }, list, tail);
   let firstId = 0;
   let lastId = 0;
   let status = "idle";
+  let opened = false;
 
   function bubble(message) {
     const label = message.kind === "hint" ? "Подсказка персонажу"
       : message.by_master ? `${names.npc} (написал мастер)`
       : names[message.kind];
-    return h("div", { class: `bubble ${message.kind}` },
+    // Прежние реплики стоят на месте, движутся только новые. Ответ персонажа уже был виден, пока он «говорил».
+    const fresh = opened && message.kind !== "npc" ? "fresh" : "";
+    return h("div", { class: `bubble ${message.kind} ${fresh}` },
       h("span", { class: "who" }, label),
       h("div", { class: "text" }, ...richText(message.text)));
   }
 
+  let tailDrawn = "";
   function drawTail(data) {
+    const snapshot = JSON.stringify([data.status, data.partial, data.error, list.childElementCount]);
+    if (snapshot === tailDrawn) return;
+    const speaking = tailDrawn.startsWith(`["thinking"`);
+    tailDrawn = snapshot;
     tail.replaceChildren();
     if (data.status === "thinking") {
-      tail.append(h("div", { class: "bubble npc" },
+      tail.append(h("div", { class: `bubble npc ${speaking ? "" : "fresh"}` },
         h("span", { class: "who" }, names.npc),
         data.partial
           ? h("div", { class: "text" }, ...richText(data.partial))
@@ -236,7 +322,7 @@ export function chatFeed({ load, names, emptyText, retry, onData }) {
         h("span", {}, data.error),
         retry && h("button", { type: "button", onclick: (event) => busy(event.target, async () => { await retry(); await loop.now(); }) }, "Повторить")));
     } else if (!list.childElementCount) {
-      tail.append(h("p", { class: "empty" }, emptyText));
+      tail.append(h("div", { class: "empty" }, avatar(npc, "huge"), h("p", {}, ...richText(emptyText))));
     }
   }
 
@@ -255,6 +341,7 @@ export function chatFeed({ load, names, emptyText, retry, onData }) {
       lastId = message.id;
     }
     status = data.status;
+    opened = true;
     drawTail(data);
     onData?.(data);
     if (atBottom) scroller.scrollTop = scroller.scrollHeight;
@@ -317,7 +404,7 @@ export function router(root, routes) {
       const match = path.match(pattern);
       if (!match) continue;
       // Своя обёртка: если уйти раньше, чем страница загрузилась, она допишет себя в пустоту.
-      const view = h("div");
+      const view = h("div", { class: "view" });
       root.replaceChildren(view);
       try {
         const result = await page(view, ...match.slice(1));

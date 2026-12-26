@@ -34,7 +34,7 @@ def running(name: str) -> bool:
 
 folder = Path(tempfile.mkdtemp())
 app = subprocess.Popen(
-    [sys.argv[1]], env={**os.environ, "NPC_DATA_DIR": str(folder), "NPC_NO_BROWSER": "1", "NPC_HOST": "127.0.0.1"}
+    [sys.argv[1]], env={**os.environ, "NPC_DATA_DIR": str(folder), "NPC_HOST": "127.0.0.1"}
 )
 for _ in range(60):
     try:
@@ -50,6 +50,13 @@ if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ["GITHUB_REF_NAME"] 
 
 with sqlite3.connect(folder / "data.db") as db:
     [key] = db.execute("SELECT value FROM settings WHERE key = 'master_key'").fetchone()
+
+if not running("msedgewebview2.exe"):
+    raise SystemExit("Окно программы не открылось")
+if request("/api/m/ai", key)["status"] != "missing":
+    raise SystemExit("На чистом компьютере программа должна сказать, что ИИ ещё не скачан")
+print("окно открыто, ИИ не скачан", flush=True)
+request("/api/m/ai", key, "POST")  # это делает мастерская, когда её открывают
 
 start, answer = time.time(), {}
 while time.time() - start < AI_MINUTES * 60:
@@ -88,9 +95,8 @@ if talk["status"] != "idle" or len(talk["messages"]) != 2:
     raise SystemExit(f"Разговор через интернет не удался: {talk}")
 print("игрок поговорил через интернет", flush=True)
 
-# Закрываем грубо, как при сбое окна: сервер и Ollama должны остановиться сами.
-subprocess.run(["taskkill", "/F", "/PID", str(app.pid)], check=True, capture_output=True)
-subprocess.run(["taskkill", "/F", "/FI", "WINDOWTITLE eq Голоса NPC"], capture_output=True)
+# Закрываем грубо, как при сбое: Ollama и ssh должны закрыться вслед за программой.
+subprocess.run(["taskkill", "/F", "/IM", "NPC-Voices.exe"], check=True, capture_output=True)
 for _ in range(30):
     if not any(map(running, ("ollama.exe", "NPC-Voices.exe", "ssh.exe"))):
         break

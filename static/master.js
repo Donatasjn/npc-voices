@@ -1,5 +1,5 @@
 import {
-  autoGrow, avatar, busy, chatFeed, composer, confirmDanger, copyText, field, h, icon, makeApi, openDialog, poll, router, toast,
+  autoGrow, avatar, busy, chatFeed, composer, confirmDanger, copyText, emblem, field, h, icon, makeApi, openDialog, poll, router, toast,
 } from "./common.js";
 
 const KEY = "npc-master-key";
@@ -11,12 +11,74 @@ if (arrived) {
   history.replaceState(null, "", "/master#/");
 }
 
-const api = makeApi(() => localStorage.getItem(KEY), (error) => {
-  app.replaceChildren(h("main", { class: "page narrow" },
-    h("h1", {}, "Вход для мастера"),
-    h("p", { class: "lead" }, error.message)));
+const api = makeApi(() => localStorage.getItem(KEY), () => {
+  localStorage.removeItem(KEY);
+  loginPage();
 });
 
+/** Другие устройства входят по паролю. Окно на компьютере мастера приходит сразу с ключом. */
+function loginPage() {
+  ai.stop();
+  const password = h("input", { type: "password", required: true, autocomplete: "current-password" });
+  const button = h("button", { class: "primary wide" }, "Войти в мастерскую");
+  app.replaceChildren(h("div", { class: "view" }, h("main", { class: "page narrow" },
+    h("div", { class: "hero small" }, emblem(), h("h1", {}, "Мастерская"), h("p", { class: "lead" }, "Сюда заходит только мастер.")),
+    h("form", {
+      class: "stack panel",
+      onsubmit: (event) => {
+        event.preventDefault();
+        busy(button, async () => {
+          localStorage.setItem(KEY, (await api("POST", "/api/master/login", { password: password.value })).key);
+          location.reload();
+        });
+      },
+    },
+    field("Пароль мастера", password, "Его задают в настройках мастерской на компьютере, где запущена программа."), button),
+    h("p", { class: "footnote" }, h("a", { href: "/" }, "Я игрок")))));
+  password.focus();
+}
+
+/** Полоса сверху: ИИ скачивается, просыпается или просит помощи. Когда всё готово, её нет. */
+const ai = (() => {
+  const strip = document.getElementById("ai");
+  let drawn = "";
+  let worked = false;
+  let loop;
+  async function look() {
+    const state = await api("GET", "/api/m/ai");
+    const working = ["loading", "progress"].includes(state.status);
+    if (working) worked = true;
+    if (state.status === "ready") {
+      if (worked) toast("ИИ готов, персонажи ждут игроков.", "ok");
+      worked = false;
+    }
+    const snapshot = JSON.stringify(state);
+    if (snapshot === drawn) return;
+    const samePart = drawn && JSON.parse(drawn).status === state.status && state.status === "progress";
+    drawn = snapshot;
+    const calm = !working && state.status !== "problem";
+    strip.classList.toggle("open", !calm);
+    if (calm) return;
+    if (!samePart) {
+      strip.replaceChildren(h("div", { class: `ai-strip ${state.status}` },
+        h("div", { class: "ai-text" }, h("b", {}, ""), h("span", {}, "")),
+        state.status === "problem" && h("button", { type: "button", onclick: (event) => busy(event.target, start) }, "Повторить"),
+        working && h("div", { class: `track ${state.status === "loading" ? "endless" : ""}` }, h("i"))));
+    }
+    strip.querySelector("b").textContent = state.title;
+    strip.querySelector("span").textContent = state.detail;
+    if (state.status === "progress") strip.querySelector(".track i").style.transform = `scaleX(${state.fraction})`;
+  }
+  async function start() {
+    await api("POST", "/api/m/ai");
+    await loop.now();
+  }
+  return {
+    begin() { loop = poll(look, 1000); start().catch(() => {}); },
+    again: () => loop?.now(),
+    stop() { loop?.stop(); strip.classList.remove("open"); strip.replaceChildren(); },
+  };
+})();
 const areaInput = (value, rows = 3, props = {}) => autoGrow(h("textarea", { rows, value: value ?? "", ...props }));
 
 // --- ссылки и приглашения ---
@@ -30,6 +92,7 @@ async function shareDialog(title, note, path, extra) {
   const { lan } = await api("GET", "/api/m/state");
   let tunnel = await api("GET", "/api/m/tunnel");
   const body = h("div", { class: "stack" });
+  const reach = h("p", { class: "hint" });
   let way = tunnel.status === "on" ? "net" : "wifi";
   let watcher;
 
@@ -74,6 +137,9 @@ async function shareDialog(title, note, path, extra) {
   function draw() {
     watcher?.stop();
     watcher = undefined;
+    reach.textContent = tunnel.status === "on"
+      ? "Код работает отовсюду: и в вашей сети Wi-Fi, и через интернет."
+      : "Сейчас код работает только в вашей сети Wi-Fi. Чтобы он работал отовсюду, включите доступ через интернет.";
     const wifi = lan.length ? lan : [location.origin];
     body.replaceChildren(h("p", { class: "hint" }, WAYS[way][1]), ...(way === "wifi" ? linkView(wifi) : netView()));
     if (way === "net" && tunnel.status !== "off") {
@@ -90,13 +156,15 @@ async function shareDialog(title, note, path, extra) {
       h("input", { type: "radio", name: "way", checked: key === way, onchange: () => { way = key; draw(); } }),
       h("span", {}, label))));
   draw();
-  openDialog(title, note && h("p", {}, note), extra, switcher, body).addEventListener("close", () => watcher?.stop());
+  openDialog(title, extra, extra && reach, note && h("p", {}, note), switcher, body).addEventListener("close", () => watcher?.stop());
 }
 
 const invite = (session) => shareDialog("Пригласить игроков",
-  "Пусть игроки наведут камеру на QR-код или откроют ссылку: игра сразу откроется в браузере.",
+  "Или пусть наведут камеру на QR-код: игра сразу откроется в браузере.",
   `/?code=${session.code}`,
-  h("p", { class: "party-code" }, session.code));
+  h("div", { class: "party-code" },
+    h("p", {}, "Игрок вводит этот код в программе или в приложении на телефоне:"),
+    h("div", { class: "cells", "aria-label": `Код партии ${session.code}` }, ...[...session.code].map((letter) => h("span", { class: "cell" }, h("b", {}, letter))))));
 
 const masterOnPhone = () => shareDialog("Открыть мастерскую на телефоне",
   "Эта ссылка даёт полный доступ мастера. Игрокам её не показывайте.",
@@ -108,19 +176,20 @@ async function homePage(root) {
   const button = h("button", { class: "primary" }, "Создать партию");
   root.append(
     h("header", { class: "bar" },
-      h("h1", {}, "Мастерская NPC"),
+      h("a", { class: "icon-button", href: "/", "aria-label": "На главный экран" }, icon("back")),
+      h("h1", {}, "Мастерская"),
       h("div", { class: "row" },
         h("button", { type: "button", onclick: (event) => busy(event.target, masterOnPhone) }, "Открыть на телефоне"),
-        h("a", { class: "button", href: "#/ai" }, "Настроить ИИ"))),
+        h("a", { class: "button", href: "#/settings" }, "Настройки"))),
     h("main", { class: "page" },
       h("h2", {}, "Партии"),
       state.sessions.length
-        ? h("div", { class: "cards" }, ...state.sessions.map((session) =>
+        ? h("div", { class: "cards arrive" }, ...state.sessions.map((session) =>
           h("a", { class: "card", href: `#/s/${session.id}` },
             h("div", { class: "card-text" },
               h("h3", {}, session.name),
-              h("p", { class: "role" }, `Код ${session.code} · персонажей: ${session.npc_count} · игроков: ${session.player_count}`)))))
-        : h("p", { class: "empty" }, "Партий пока нет. Создайте первую, чтобы добавить персонажей и позвать игроков."),
+              h("p", { class: "role-line" }, `Код ${session.code} · персонажей: ${session.npc_count} · игроков: ${session.player_count}`)))))
+        : h("div", { class: "empty" }, emblem(), h("p", {}, "Партий пока нет. Создайте первую, чтобы добавить персонажей и позвать игроков.")),
       h("form", {
         class: "inline-form",
         onsubmit: (event) => {
@@ -147,12 +216,16 @@ async function sessionPage(root, id, tab = "") {
     }),
   });
   const title = h("h1");
+  const code = h("button", {
+    class: "code-chip", type: "button", title: "Скопировать код партии",
+    onclick: () => copyText(data.session.code, null, "Код скопирован."),
+  }, h("span", {}, data.session.code), icon("copy"));
   const knocking = h("div", { class: "stack", role: "status" });
   const body = h("div", { class: "stack" });
   root.append(
     h("header", { class: "bar" },
       h("a", { class: "icon-button", href: "#/", "aria-label": "К списку партий" }, icon("back")),
-      title,
+      title, code,
       h("div", { class: "row" }, paused,
         h("button", { class: "primary", type: "button", onclick: (event) => busy(event.target, () => invite(data.session)) }, "Пригласить игроков"))),
     h("nav", { class: "tabs", "aria-label": "Разделы партии" }, ...TABS.map(([key, label]) =>
@@ -189,6 +262,7 @@ async function sessionPage(root, id, tab = "") {
     const snapshot = JSON.stringify(data);
     // Форму партии перерисовывать нельзя: мастер может в ней печатать.
     if (snapshot === drawn || (tab === "party" && drawn)) return;
+    body.classList.toggle("arrive", !drawn);
     drawn = snapshot;
     body.replaceChildren(...draw(data, async () => { await loop.now(); await loop.now(); }));
   }, 3000);
@@ -219,7 +293,7 @@ function npcsTab(data, refresh) {
         avatar(npc, "big"),
         h("div", { class: "card-text" },
           h("h2", {}, npc.name),
-          npc.role && h("p", { class: "role" }, npc.role),
+          npc.role && h("p", { class: "role-line" }, npc.role),
           h("span", { class: `pill ${npc.visible ? "ok" : ""}` }, npc.visible ? "Доступен игрокам" : "Скрыт"),
           h("div", { class: "row" },
             h("button", {
@@ -486,6 +560,7 @@ async function watchPage(root, sessionId, npcId, playerId) {
       h("span", {}, label))));
   const revealed = h("details", { class: "about", hidden: true });
   const feed = chatFeed({
+    npc,
     names: { npc: npc.name, player: player.name },
     emptyText: "Разговор пуст.",
     load: (after) => api("GET", `${path}?after=${after}`),
@@ -500,7 +575,7 @@ async function watchPage(root, sessionId, npcId, playerId) {
     h("header", { class: "bar" },
       h("a", { class: "icon-button", href: `#/s/${sessionId}/chats`, "aria-label": "К разговорам" }, icon("back")),
       avatar(npc),
-      h("div", { class: "bar-title" }, h("h1", {}, npc.name), h("p", { class: "role" }, `говорит с: ${player.name}`)),
+      h("div", { class: "bar-title" }, h("h1", {}, npc.name), h("p", { class: "role-line" }, `говорит с: ${player.name}`)),
       h("button", {
         class: "danger-text", type: "button",
         onclick: async (event) => {
@@ -515,9 +590,32 @@ async function watchPage(root, sessionId, npcId, playerId) {
   return feed.stop;
 }
 
-// --- настройки ИИ ---
-async function aiPage(root) {
+// --- настройки ---
+/** Пароль нужен, чтобы войти в мастерскую с телефона или другого компьютера. */
+function passwordForm(has) {
+  const password = h("input", { type: "password", autocomplete: "new-password", maxLength: 200, minLength: 6, required: true });
+  const save = h("button", { class: "primary" }, has ? "Сменить пароль" : "Задать пароль");
+  const change = async (value, message) => {
+    localStorage.setItem(KEY, (await api("PUT", "/api/m/password", { password: value })).key);
+    toast(message, "ok");
+    dispatchEvent(new Event("hashchange"));
+  };
+  return h("form", {
+    class: "stack panel",
+    onsubmit: (event) => { event.preventDefault(); busy(save, () => change(password.value, "Пароль сохранён. Остальные устройства вышли из мастерской.")); },
+  },
+  h("h2", {}, "Пароль мастера"),
+  h("p", { class: "hint" }, has
+    ? "Пароль задан. С ним можно войти в мастерскую с любого устройства: на странице игры нажмите «Я мастер»."
+    : "Пока пароля нет, в мастерскую пускает только это окно и ваша личная ссылка. Задайте пароль, чтобы входить с других устройств."),
+  field(has ? "Новый пароль" : "Пароль", password, "Не короче шести знаков."),
+  h("div", { class: "row between" }, save,
+    has && h("button", { class: "danger-text", type: "button", onclick: (event) => busy(event.target, () => change("", "Вход по паролю выключен.")) }, "Убрать пароль")));
+}
+
+async function settingsPage(root) {
   const settings = await api("GET", "/api/m/settings");
+  const { has_password: hasPassword } = await api("GET", "/api/m/state");
   const radio = (value) => h("input", { type: "radio", name: "provider", value, checked: settings.provider === value, onchange: toggle });
   const claude = radio("claude");
   const ollama = radio("ollama");
@@ -532,7 +630,7 @@ async function aiPage(root) {
   const ollamaBox = h("div", { class: "stack" },
     field("Модель", model, settings.ollama_models.length
       ? `Установлены: ${settings.ollama_models.join(", ")}`
-      : "Приложение само скачает и запустит модель. Ход загрузки виден в маленьком окне запуска."),
+      : "Программа сама скачает и запустит модель, ход загрузки виден вверху."),
     h("datalist", { id: "ollama-models" }, ...settings.ollama_models.map((item) => h("option", { value: item }))),
     field("Адрес Ollama", url));
   function toggle() {
@@ -543,9 +641,9 @@ async function aiPage(root) {
 
   root.append(
     h("header", { class: "bar" },
-      h("a", { class: "icon-button", href: "#/", "aria-label": "К списку партий" }, icon("back")), h("h1", {}, "Кто отвечает за персонажей")),
-    h("main", { class: "page" }, h("form", {
-      class: "stack narrow",
+      h("a", { class: "icon-button", href: "#/", "aria-label": "К списку партий" }, icon("back")), h("h1", {}, "Настройки")),
+    h("main", { class: "page narrow stack" }, h("form", {
+      class: "stack panel",
       onsubmit: (event) => {
         event.preventDefault();
         busy(save, async () => {
@@ -561,15 +659,17 @@ async function aiPage(root) {
         });
       },
     },
+    h("h2", {}, "Кто отвечает за персонажей"),
     h("label", { class: "check" }, claude, h("span", {}, "Claude Haiku через интернет", h("small", {}, "Нужен ключ API, оплата за использование. Компьютер может быть любым."))),
     h("label", { class: "check" }, ollama, h("span", {}, "Модель на этом компьютере через Ollama", h("small", {}, "Бесплатно и без интернета. Нужна хорошая видеокарта, ответы проще."))),
-    claudeBox, ollamaBox, save, result)));
+    claudeBox, ollamaBox, save, result), passwordForm(hasPassword)));
 }
 
+if (localStorage.getItem(KEY)) ai.begin();
 router(app, [
   [/^\/s\/([\w-]+)\/npc\/([\w-]+)$/, npcPage],
   [/^\/s\/([\w-]+)\/chat\/([\w-]+)\/([\w-]+)$/, watchPage],
   [/^\/s\/([\w-]+)(?:\/(chats|players|party))?$/, sessionPage],
-  [/^\/ai$/, aiPage],
+  [/^\/settings$/, settingsPage],
   [/^\/$/, homePage],
 ]);
