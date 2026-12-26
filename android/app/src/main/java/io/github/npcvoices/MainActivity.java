@@ -36,8 +36,8 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import com.google.zxing.integration.android.IntentIntegrator;
-import com.google.zxing.integration.android.IntentResult;
+import com.google.zxing.client.android.Intents;
+import com.journeyapps.barcodescanner.CaptureActivity;
 import java.util.Locale;
 import java.util.concurrent.Callable;
 
@@ -47,6 +47,7 @@ public class MainActivity extends Activity {
     private static final String CODE = "code";
     private static final String NAME = "name";
     private static final int PICK_FILES = 1;
+    private static final int SCAN = 2;
 
     private SharedPreferences settings;
     private WebView web;
@@ -187,12 +188,12 @@ public class MainActivity extends Activity {
     }
 
     private void scanCode() {
-        new IntentIntegrator(this)
-                .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
-                .setPrompt("Наведите камеру на QR-код мастера")
-                .setBeepEnabled(false)
-                .setOrientationLocked(false)
-                .initiateScan();
+        startActivityForResult(new Intent(this, CaptureActivity.class)
+                .setAction(Intents.Scan.ACTION)
+                .putExtra(Intents.Scan.FORMATS, "QR_CODE")
+                .putExtra(Intents.Scan.PROMPT_MESSAGE, "Наведите камеру на QR-код мастера")
+                .putExtra(Intents.Scan.BEEP_ENABLED, false)
+                .putExtra(Intents.Scan.ORIENTATION_LOCKED, false), SCAN);
     }
 
     private void askLink() {
@@ -296,11 +297,11 @@ public class MainActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (request == PICK_FILES) {
             givePickedFiles(result, data);
-            return;
-        }
-        IntentResult scanned = IntentIntegrator.parseActivityResult(request, result, data);
-        if (scanned != null && scanned.getContents() != null) {
-            openLink(scanned.getContents());
+        } else if (request == SCAN && result == RESULT_OK && data != null) {
+            String scanned = data.getStringExtra(Intents.Scan.RESULT);
+            if (scanned != null) {
+                openLink(scanned);
+            }
         }
     }
 

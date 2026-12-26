@@ -75,7 +75,9 @@ def wait_for(text: str, seconds: int = 60) -> tuple[int, int]:
                 return place
         time.sleep(1)
     shot("не-нашли")
-    print(adb("logcat", "-d", "-b", "crash,main", "-t", "400", "*:E").decode("utf-8", "replace")[-6000:])
+    journal = adb("logcat", "-d", "-b", "all").decode("utf-8", "replace").splitlines()
+    about = [line for line in journal if re.search(r" E AndroidRuntime|FATAL|am_crash|E .*(npcvoices|zxing|journeyapps)", line)]
+    print("\n".join(line[:300] for line in about[-60:]), flush=True)
     raise SystemExit(f"На экране нет «{text}». Есть: {[n[0] for n in nodes() if n[0]]}")
 
 
@@ -96,8 +98,10 @@ def type_into(field: int, text: str) -> None:
     edits = [place for _, kind, place in nodes() if kind == "android.widget.EditText"]
     tap(edits[field])
     adb("shell", "input", "text", text)
-    adb("shell", "input", "keyevent", "111")  # Esc прячет клавиатуру
     time.sleep(1)
+    if b"mInputShown=true" in adb("shell", "dumpsys", "input_method"):
+        adb("shell", "input", "keyevent", "111")  # Esc прячет клавиатуру, а без неё сработал бы как «Назад»
+        time.sleep(1)
 
 
 def run_server(port: int, internet: bool) -> dict:
